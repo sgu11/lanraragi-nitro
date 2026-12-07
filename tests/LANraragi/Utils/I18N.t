@@ -12,6 +12,15 @@ my $handle = LANraragi::Utils::I18N->get_handle('en');
 my @reader_keys = (
     'F or Middle-click: toggle fullscreen mode',
     'Adaptive Offset',
+    'Cover scan in progress',
+    'Scan incomplete',
+    'Not scanned yet',
+    'No archives match the current filters.',
+    'No tag suggestions.',
+    'Tag suggestions: {0}',
+    'Already in library',
+    'Open existing archive',
+
     'Sliding page transitions',
     'Slide duration',
     'Click duration; touch uses this value as spring response time, not a fixed completion time. Single and double pages only.',

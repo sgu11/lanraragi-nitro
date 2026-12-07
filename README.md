@@ -10,6 +10,13 @@ reader, library workflow, duplicate review, image pipeline을 확장한 feature
 fork입니다. 많은 archive를 더 빠르게 탐색하고, 읽고, 비교하고, 정리하는
 과정에 초점을 둡니다.
 
+## 최신 스냅샷
+
+- 라이브러리·중복 검토 화면은 새 데이터를 불러오는 동안 기존 결과를 유지합니다.
+- 백업 복원은 중단된 작업을 재개할 수 있습니다. 검증 업로드는 ZIP/CBZ의 각 이미지와 전체 체크섬을 확인하고 작업 상태를 조회할 수 있습니다.
+- 리더는 페이지 전환 뒤에 adaptive offset을 적용합니다. 여백 자르기는 어두운 스캔 띠 사이의 밝은 여백도 감지합니다.
+- 이미지 변환 경로와 라이브러리·카테고리 갱신을 개선했습니다.
+
 ## 2026-09 업데이트
 
 - Reader에 중단 가능한 슬라이드 전환과 터치 탐색을 추가하고, 이동 방향과 디코딩된 픽셀 예산에 맞춰 다음 페이지를 준비합니다.
@@ -71,8 +78,7 @@ Adaptive offset은 표지와 wide page를 한 장으로 유지하면서, portrai
 
 짧을수록 좋습니다. 2026-07-19에 official upstream
 [`b94e4805`](https://github.com/Difegue/LANraragi/commit/b94e4805677d4ca75e7d61ca13c4e3e99c4b99c8)와
-공개 Nitro [`653420ac`](https://github.com/sgu11/lanraragi-nitro/commit/653420ac72f0172f319f7dc27f2da47f78e108f0)의
-동일 reader pipeline을 같은 70-page WebP archive에서 비교했습니다. Chrome
+당시 Nitro reader pipeline을 같은 70-page WebP archive에서 비교했습니다. Chrome
 150, `1440x900`, double-page on, preload `5`, progress write off 조건입니다.
 
 ```mermaid

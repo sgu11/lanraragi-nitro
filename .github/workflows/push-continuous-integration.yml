@@ -36,7 +36,7 @@ env:
   INTEGRATION_TEST_REPOSITORY: ${{ inputs.integration_test_repository || 'psilabs-dev/aio-lanraragi' }}
   INTEGRATION_TEST_REF: ${{ inputs.integration_test_ref || '8f2fba6cfc5f582e776615359113d9ff37218b3d' }}
 
-name: Fork Validation Gate
+name: Nitro Validation
 
 jobs:
   classify:
@@ -64,7 +64,7 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
             BASE_SHA="$PR_BASE_SHA"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && ! printf '%s' "$BEFORE_SHA" | grep -Eq '^0+$'; then
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [[ ! "$BEFORE_SHA" =~ ^0+$ ]]; then
             BASE_SHA="$BEFORE_SHA"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF_NAME" != "$DEFAULT_BRANCH" ]; then
             BASE_SHA=$(git merge-base "$CURRENT_SHA" "origin/$DEFAULT_BRANCH")
@@ -78,15 +78,9 @@ jobs:
           node tools/classify-change-surface.mjs \
             --changes-file /tmp/lrr-changes.txt \
             --github-output "$GITHUB_OUTPUT"
-      - name: Share change inventory with the fast gate
-        uses: actions/upload-artifact@v7
-        with:
-          name: lrr-change-inventory
-          path: /tmp/lrr-changes.txt
-          retention-days: 1
 
-  forkGate:
-    name: Fast fork push gate
+  nitroGate:
+    name: Fast Nitro push gate
     needs: classify
     runs-on: ubuntu-latest
     steps:
@@ -95,11 +89,6 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-      - name: Download classified change inventory
-        uses: actions/download-artifact@v4
-        with:
-          name: lrr-change-inventory
-          path: /tmp/lrr-change-inventory
       - run: npm ci
       - run: npm run lint
       - run: npm run test:js
@@ -107,7 +96,6 @@ jobs:
       - run: >-
           node tools/audit-public-mounts.mjs
           --mounts-file tools/fixtures/mounts-complete.txt
-          --changes-file /tmp/lrr-change-inventory/lrr-changes.txt
       - run: npm audit --audit-level=high
 
   testSuite:
@@ -175,10 +163,8 @@ jobs:
         run: docker load -i "${{ runner.temp }}/lanraragi-ci.tar"
       - name: Checkout aio-lanraragi integration tests
         run: |
-          printf '%s\n' "$INTEGRATION_TEST_REPOSITORY" |
-            grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
-          printf '%s\n' "$INTEGRATION_TEST_REF" |
-            grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+          [[ "$INTEGRATION_TEST_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$INTEGRATION_TEST_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]
           git init aio-lanraragi
           git -C aio-lanraragi remote add origin \
             "https://github.com/${INTEGRATION_TEST_REPOSITORY}.git"

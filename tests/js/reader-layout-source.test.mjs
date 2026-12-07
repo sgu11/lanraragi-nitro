@@ -398,7 +398,7 @@ test("border crop redraw preserves a shifted double-page spread", async () => {
     assert.match(goToPage, /requestedDisplayWindow \|\| \(preserveDisplayWindow && activeDisplayWindowWasRequested \? activeDisplayWindow : null\)/);
 });
 
-test("queued reader navigation runs before stale-page readahead", async () => {
+test("queued reader navigation runs before adaptive relayout and readahead", async () => {
     const js = await source("public/js/mod/reader_common.js");
     const runQueuedStart = js.indexOf("function runQueuedReaderNavigation()");
     const runQueuedEnd = js.indexOf("function markUserInteractionBeforeInitialPageScroll", runQueuedStart);
@@ -407,7 +407,7 @@ test("queued reader navigation runs before stale-page readahead", async () => {
     const runQueuedReaderNavigation = js.slice(runQueuedStart, runQueuedEnd);
     const goToPage = js.slice(goToStart, goToEnd);
     const queuedIndex = goToPage.indexOf("const ranQueuedNavigation = runQueuedReaderNavigation();");
-    const preloadIndex = goToPage.search(/if \(!ranQueuedNavigation && !infiniteScroll\) \{\s*preloadImages\(\);\s*\}/);
+    const preloadIndex = goToPage.search(/if \(!ranQueuedNavigation && !infiniteScroll && !applyPendingAdaptiveOffset\(\)\) \{\s*preloadImages\(\);\s*\}/);
 
     assert.notEqual(runQueuedStart, -1);
     assert.notEqual(runQueuedEnd, -1);
@@ -488,7 +488,7 @@ test("explicit double-page reload revalidates restored windows after wide-page p
     const goToEnd = js.indexOf("function updateProgress()", goToStart);
     const helper = js.slice(helperStart, helperEnd);
     const goToPage = js.slice(goToStart, goToEnd);
-    const probeIndex = goToPage.indexOf("await Promise.all(");
+    const probeIndex = goToPage.indexOf("await Promise.allSettled(");
     const probedWindowIndex = goToPage.indexOf("const probedDisplayWindow = getDisplayWindow(targetPage, getSpreadState({");
     const displayWindowIndex = goToPage.indexOf("const displayWindow = displayWindowOverride && !displayWindowHasWidePage(displayWindowOverride)");
 

@@ -17,10 +17,31 @@ use LANraragi::Model::Stats;
 use LANraragi::Model::Search;
 use LANraragi::Utils::Database qw(set_tags);
 
-# Mock Redis
+# Seed disposable Redis from the shared library fixture
 my $cwd = getcwd;
 require $cwd . "/tests/mocks.pl";
-setup_redis_mock();
+require './tests/redis_test_server.pl';
+my ($fixture_db, $fixture_guard) = start_test_redis();
+my $fixture_search = Redis->new(sock => "$fixture_guard->{dir}/redis.sock");
+$fixture_search->select(3);
+my $fixture_config = Redis->new(sock => "$fixture_guard->{dir}/redis.sock");
+$fixture_config->select(2);
+no warnings 'redefine';
+local *Redis::quit = sub {};
+local *LANraragi::Model::Config::get_redis = sub { $fixture_db };
+local *LANraragi::Model::Config::get_redis_search = sub { $fixture_search };
+local *LANraragi::Model::Config::get_redis_config = sub { $fixture_config };
+my $library = library_fixture();
+for my $key (keys %$library) {
+    my $value = $library->{$key};
+    if ($key =~ /^TANK_/) {
+        $fixture_db->zadd($key, map { ($value->{$_}, $_) } keys %$value);
+    } elsif ($key eq 'LRR_CONFIG') {
+        $fixture_config->hset($key, %$value);
+    } elsif (ref $value eq 'HASH') {
+        $fixture_db->hset($key, map { ($_, LANraragi::Utils::Redis::redis_encode($value->{$_})) } keys %$value);
+    }
+}
 
 my $redis = LANraragi::Model::Config->get_redis;
 
@@ -243,6 +264,10 @@ ok($meta_result2, 'Updated tank own tags');
 
 my @series_index = $redis_search->smembers("INDEX_series:test series");
 ok((grep { $_ eq $index_tank_id } @series_index), 'Tank in INDEX for its own tags');
+
+# Test: Check that get_all_tags return imputed and tank tags.
+my $tags = LANraragi::Model::Tankoubon::get_full_tags($index_tank_id);
+is($tags, 'series:test series,fruit:elderberry', 'Tank returns imputed + own tags');
 
 # Test: Bulk update_archive_list handles index updates
 # Add cherry archive, remove elderberry (banana) archive

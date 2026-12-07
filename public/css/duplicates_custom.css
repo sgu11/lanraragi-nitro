@@ -113,12 +113,25 @@
 }
 
 #dupes-review-shell {
+    position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr) 300px;
     gap: 12px;
     max-width: 1680px;
     margin: 0 auto;
     align-items: start;
+}
+
+#dupes-load-status {
+    position: absolute;
+    inset-block-start: -8px;
+    inset-inline-end: 8px;
+    z-index: 1;
+    padding: 4px 8px;
+    border-radius: 4px;
+    background: #20221f;
+    color: #f4f1e8;
+    pointer-events: none;
 }
 
 #dupes-active-stage {

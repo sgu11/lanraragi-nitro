@@ -96,12 +96,12 @@ export function createReaderOverlay({ getState, setCurrentChapter, getCurrentCha
 
             const thumbCss = (localStorage.cropthumbs === "true") ? "id3" : "id3 nocrop";
             const { arcId, localPage } = getArchiveForPage(page);
-            const thumbnailUrl = new LRR.ApiURL(`/api/archives/${arcId}/thumbnail?page=${localPage}`);
+            const thumbnailUrl = new LRR.ApiURL(`/api/archives/${arcId}/thumbnail?page=${localPage}&thumbv=2`);
 
             let thumbnail = `
                 <div class='${thumbCss} quick-thumbnail' page='${index}' style='display: inline-block; cursor: pointer'>
                     <span class='page-number'>${I18N.ReaderPage(page)}</span>
-                    <img src="${thumbnailUrl}" id="${index}_thumb" loading="lazy" alt="${I18N.ReaderPage(page)}" />`;
+                    <img data-thumbnail-src="${thumbnailUrl}" id="${index}_thumb" loading="lazy" alt="${I18N.ReaderPage(page)}" />`;
 
             if (LRR.isUserLogged())
                 thumbnail += `<a href="#" style="padding:12px; top:2%; left:72%;"

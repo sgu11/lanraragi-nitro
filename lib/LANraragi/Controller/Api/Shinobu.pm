@@ -16,18 +16,25 @@ BEGIN {
     }
 }
 
+sub _load_unix_shinobu {
+    my $pidfile = get_temp . "/shinobu.pid";
+    return unless -e $pidfile;
+    my $ref = eval { retrieve($pidfile) };
+    return ref($ref) ? $$ref : undef;
+}
+
 sub shinobu_status {
     my $self    = shift->openapi->valid_input or return;
 
     if ( IS_UNIX ) {
-        my $shinobu = ${ retrieve( get_temp . "/shinobu.pid" ) };
+        my $shinobu = _load_unix_shinobu();
 
         $self->render(
             openapi => {
                 operation => "shinobu_status",
                 success   => 1,
-                is_alive  => $shinobu->poll(),
-                pid       => $shinobu->pid
+                is_alive  => $shinobu ? ( $shinobu->poll() ? 1 : 0 ) : 0,
+                pid       => $shinobu ? $shinobu->pid : 0
             }
         );
     } else {
@@ -58,14 +65,14 @@ sub reset_filemap {
     # since we'll have to restart shinobu anyway to proc filemap re-creation.
 
     my $redis = $self->LRR_CONF->get_redis_config;
-    $redis->del("LRR_FILEMAP");
+    $redis->del( "LRR_FILEMAP", "LRR_FILEMAP_PENDING" );
     $redis->quit();
 
     if ( IS_UNIX ) {
-        my $shinobu = ${ retrieve( get_temp . "/shinobu.pid" ) };
+        my $shinobu = _load_unix_shinobu();
 
         #commit sudoku
-        $shinobu->kill();
+        $shinobu->kill() if $shinobu;
     } else {
         open( my $fh, "<", get_temp() . "/shinobu.pid-s6" );
         chomp(my $pid = <$fh>);
@@ -101,10 +108,10 @@ sub stop_shinobu {
     my $self    = shift->openapi->valid_input or return;
 
     if ( IS_UNIX ) {
-        my $shinobu = ${ retrieve( get_temp . "/shinobu.pid" ) };
+        my $shinobu = _load_unix_shinobu();
 
         #commit sudoku
-        $shinobu->kill();
+        $shinobu->kill() if $shinobu;
     } else {
         open( my $fh, "<", get_temp() . "/shinobu.pid-s6" );
         chomp(my $pid = <$fh>);
@@ -123,10 +130,10 @@ sub restart_shinobu {
     my $self    = shift->openapi->valid_input or return;
 
     if ( IS_UNIX ) {
-        my $shinobu = ${ retrieve( get_temp . "/shinobu.pid" ) };
+        my $shinobu = _load_unix_shinobu();
 
         #commit sudoku
-        $shinobu->kill();
+        $shinobu->kill() if $shinobu;
     } else {
         open( my $fh, "<", get_temp() . "/shinobu.pid-s6" );
         chomp(my $pid = <$fh>);

@@ -21,6 +21,9 @@
     <link rel="stylesheet" type="text/css" href="[% c.url_for("/css/vendor/jquery.contextMenu.min.css?$asset_version") %]" />
     [% csshead %]
 
+    [% IF id.match('^[a-fA-F0-9]{40}$') %]
+    <link rel="preload" as="fetch" crossorigin href="[% c.url_for("/api/archives/$id/metadata") %]" />
+    [% END %]
     [% INCLUDE common/importmap %]
 
     <!-- Collapse the reader module graph's discovery waterfall. reader.js is
@@ -40,6 +43,12 @@
     <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-chrome.js?$asset_version") %]" />
     <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-nav-keys.js?$asset_version") %]" />
     <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-spread.js?$asset_version") %]" />
+    <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-display.js?$asset_version") %]" />
+    <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-navigation.js?$asset_version") %]" />
+    <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-stamps.js?$asset_version") %]" />
+    <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-slide.js?$asset_version") %]" />
+    <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-slide-controller.js?$asset_version") %]" />
+    <link rel="modulepreload" href="[% c.url_for("/js/$version/mod/reader-slide-motion.js?$asset_version") %]" />
     <link rel="modulepreload" href="[% c.url_for("/js/$version/vendor/fscreen.esm.js?$asset_version") %]" />
 
     <script src="[% c.url_for("/js/vendor/jquery.min.js?$asset_version") %]" defer></script>
@@ -83,7 +92,7 @@
             </div>
 
             <a id="display">
-                <img id="img" class="reader-image" src="[% first_page_url %]" fetchpriority="high" alt="[% c.lh('Reader page') %]"><img id="img_doublepage" class="reader-image" src="" fetchpriority="high" alt="[% c.lh('Reader page') %]">
+                <img id="img" class="reader-image" [% IF first_page_url %]src="[% first_page_url %]&amp;size=1280" srcset="[% first_page_url %]&amp;size=1280 1280w, [% first_page_url %]&amp;size=1920 1920w, [% first_page_url %]&amp;size=2560 2560w, [% first_page_url %]&amp;size=3200 3200w, [% first_page_url %]&amp;size=4096 4096w" sizes="100vw"[% END %] fetchpriority="high" alt="[% c.lh('Reader page') %]"><img id="img_doublepage" class="reader-image" src="" fetchpriority="high" alt="[% c.lh('Reader page') %]">
             </a>
 
         </div>
@@ -185,8 +194,7 @@
         </div>
 
         <div id="pages-section">
-    </div>
-    </div>
+        </div>
     </div>
     <svg style="display:none; position:absolute; width:0; height:0">
         <filter id="sharpen">

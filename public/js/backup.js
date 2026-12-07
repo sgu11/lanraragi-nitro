@@ -1,9 +1,28 @@
 /**
  * Backup Operations
  */
-import * as Server from "./mod/server.js";
-import * as LRR from "./mod/common.js";
+import * as Server from "lrr-server";
+import * as LRR from "lrr-common";
 import I18N from "i18n";
+
+let operationInFlight = false;
+
+function beginOperation(status) {
+    if (operationInFlight) return false;
+    operationInFlight = true;
+    $("#do-backup, #fileupload").prop("disabled", true);
+    $("#processing").show();
+    $("#processing-status").text(status);
+    $("#result, #progress-info").empty();
+    return true;
+}
+
+function finishOperation(message) {
+    operationInFlight = false;
+    $("#processing").hide();
+    $("#do-backup, #fileupload").prop("disabled", false);
+    $("#result").text(message);
+}
 
 function initializeAll() {
     // bind events to DOM
@@ -14,54 +33,33 @@ function initializeAll() {
     $("#fileupload").fileupload({
         url: new LRR.ApiURL("/api/database/restore"),
         dataType: "json",
+        add(e, data) {
+            if (beginOperation(I18N.BackupUploading)) data.submit();
+        },
         done(e, data) {
             if (data.result.success === 1) {
-                $("#processing").attr("style", "");
-                $("#processing-status").html(I18N.BackupRestoring);
-                $("#result").html("");
-                
-                // Poll the job status
+                $("#processing-status").text(I18N.BackupRestoring);
                 pollJob(data.result.job, false);
             } else {
-                $("#result").text(data.result.error);
+                finishOperation(data.result.error || I18N.BackupFailed);
             }
         },
 
         fail() {
-            $("#processing").attr("style", "display:none");
-            $("#result").html(I18N.BackupFailed);
-        },
-
-        progressall() {
-            $("#result").html("");
-            $("#processing").attr("style", "");
-            $("#processing-status").html(I18N.BackupUploading);
+            finishOperation(I18N.BackupFailed);
         },
 
     });
 }
 
-function startBackup() {
-    $("#processing").attr("style", "");
-    $("#processing-status").html(I18N.BackupGenerating);
-    $("#result").html("");
-    $("#progress-info").html("");
-    
-    // Disable button to prevent double-clicks
-    $("#do-backup").prop("disabled", true);
-
-    // Call the API endpoint to queue the backup job
-    return Server.callAPI("/api/database/backup", "POST", null, I18N.GenericReponseError,
-        (data) => {
-            if (data.success === 1) {
-                pollJob(data.job, true);
-            } else {
-                $("#processing").attr("style", "display:none");
-                $("#result").html(I18N.BackupFailed);
-                $("#do-backup").prop("disabled", false);
-            }
-        },
-    );
+async function startBackup() {
+    if (!beginOperation(I18N.BackupGenerating)) return;
+    try {
+        const data = await Server.callAPISilent("/api/database/backup", "POST");
+        pollJob(data.job, true);
+    } catch (error) {
+        finishOperation(`${I18N.BackupFailed}: ${error.message}`);
+    }
 }
 
 function pollJob(jobId, isBackup) {
@@ -70,24 +68,15 @@ function pollJob(jobId, isBackup) {
         jobId,
         true,
         (_) => {
-            // Job completed successfully
-            $("#processing").attr("style", "display:none");
-            $("#do-backup").prop("disabled", false);
-            
             if (isBackup) {
-                // Download the backup file using API endpoint
-                window.open(`./api/database/backup/${jobId}?format=file`, "_blank");
-                $("#result").html(I18N.BackupComplete);
+                finishOperation(I18N.BackupComplete);
+                window.open(new LRR.ApiURL(`/api/database/backup/${jobId}?format=file`), "_blank");
             } else {
-                $("#result").html(I18N.BackupRestored);
-                Server.invalidateCache();
+                finishOperation(I18N.BackupRestored);
             }
         },
         (error) => {
-            // Job failed
-            $("#processing").attr("style", "display:none");
-            $("#do-backup").prop("disabled", false);
-            $("#result").text(`${I18N.BackupFailed}: ${error}`);
+            finishOperation(`${I18N.BackupFailed}: ${error.message}`);
         },
         (notes) => {
             // Progress update
@@ -98,21 +87,21 @@ function pollJob(jobId, isBackup) {
 
 function updateProgress(notes) {
     if (!notes || !notes.status) return;
-    
+
     let progressText = notes.status + "<br/>";
-    
+
     if (notes.categories_processed !== undefined && notes.total_categories !== undefined) {
         progressText += `Categories: ${notes.categories_processed}/${notes.total_categories}<br/>`;
     }
-    
+
     if (notes.tankoubons_processed !== undefined && notes.total_tankoubons !== undefined) {
         progressText += `Tankoubons: ${notes.tankoubons_processed}/${notes.total_tankoubons}<br/>`;
     }
-    
+
     if (notes.archives_processed !== undefined && notes.total_archives !== undefined) {
         progressText += `Archives: ${notes.archives_processed}/${notes.total_archives}`;
     }
-    
+
     $("#progress-info").html(progressText);
 }
 

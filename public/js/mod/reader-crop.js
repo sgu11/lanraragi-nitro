@@ -5,7 +5,7 @@
  * changes only need a small integration point to preserve this feature.
  */
 
-export const BORDER_CROP_CACHE_VERSION = "6";
+export const BORDER_CROP_CACHE_VERSION = "7";
 
 export function readBorderCropPreference(storage = localStorage) {
     return storage.cropBorders === "true";
@@ -44,5 +44,22 @@ export function getReaderImageSource({ rawSrc, index, enabled, dimensions, isWid
     const url = new URL(rawSrc, baseHref);
     url.searchParams.set("crop", "border");
     url.searchParams.set("cropv", BORDER_CROP_CACHE_VERSION);
+    return `${url.pathname}${url.search}${url.hash}`;
+}
+
+export function getDisplayImageSource(rawSrc, viewportWidth = window.innerWidth, dpr = window.devicePixelRatio || 1) {
+    if (!rawSrc) return rawSrc;
+    const needed = viewportWidth * Math.min(dpr, 3);
+    const size = [1280, 1920, 2560, 3200, 4096].find((bucket) => bucket >= needed) || 4096;
+    const url = new URL(rawSrc, window.location.href);
+    url.searchParams.set("size", size);
+    return `${url.pathname}${url.search}${url.hash}`;
+}
+
+export function getOriginalImageSource(rawSrc) {
+    const url = new URL(rawSrc, window.location.href);
+    url.searchParams.delete("size");
+    url.searchParams.delete("crop");
+    url.searchParams.set("original", "true");
     return `${url.pathname}${url.search}${url.hash}`;
 }

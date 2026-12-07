@@ -10,6 +10,13 @@ and plugin compatibility while extending its reader, library workflow,
 duplicate review, and image pipeline. It focuses on making large archive
 collections faster to browse, read, compare, and maintain.
 
+## Current snapshot
+
+- Library and duplicate review screens keep existing results visible while loading.
+- Interrupted backup restores can resume. Validated uploads check the ZIP/CBZ checksum and each image and expose the operation status.
+- The reader lets page turns settle before applying adaptive offsets. Border cropping also detects light margins between dark scan strips.
+- The image transform pipeline and library and category updates have been improved.
+
 ## September 2026 update
 
 - Add interruptible reader sliding transitions and touch navigation, with direction-aware warming bounded by decoded pixel memory.
@@ -71,9 +78,7 @@ single while aligning the first portrait double-page spread as either
 
 Lower is better. On 2026-07-19, official upstream
 [`b94e4805`](https://github.com/Difegue/LANraragi/commit/b94e4805677d4ca75e7d61ca13c4e3e99c4b99c8) and
-the same Reader pipeline published in Nitro
-[`653420ac`](https://github.com/sgu11/lanraragi-nitro/commit/653420ac72f0172f319f7dc27f2da47f78e108f0)
-were compared on the same 70-page WebP archive. The run used Chrome 150, a
+the Nitro reader pipeline at the time were compared on the same 70-page WebP archive. The run used Chrome 150, a
 `1440x900` viewport, double-page mode, preload `5`, and progress writes off.
 
 ```mermaid

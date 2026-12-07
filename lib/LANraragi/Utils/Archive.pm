@@ -27,6 +27,8 @@ use File::Temp qw(tempdir);
 use POSIX qw(strerror);
 use Digest::SHA qw(sha256_hex);
 use Mojo::DOM;
+use Mojo::JSON qw(encode_json);
+use LANraragi::Utils::RedisScript qw(evalsha_cached);
 use Mojo::URL;
 use Mojo::UserAgent;
 use Socket qw(AF_INET AF_INET6 SOCK_STREAM getaddrinfo inet_ntop unpack_sockaddr_in unpack_sockaddr_in6);
@@ -37,14 +39,15 @@ use LANraragi::Utils::Generic    qw(is_image shasum_str);
 use LANraragi::Utils::Redis      qw(redis_decode redis_encode);
 use LANraragi::Utils::Path       qw(get_archive_path open_path_or_die);
 use LANraragi::Utils::Resizer    qw(get_resizer);
-use LANraragi::Utils::PageCache  qw(put clear_by_id);
+use LANraragi::Utils::PageCache  qw(put clear_by_id get_generation is_current_generation);
 use LANraragi::Utils::Vips       ();
+use LANraragi::Utils::ImagePipeline;
 
 # Utilitary functions for handling Archives.
 # Relies on Libarchive (for zip, cbz), VIPS (for PDFs) and Mojo::UserAgent (for CBW web comics).
 use Exporter 'import';
 our @EXPORT_OK =
-  qw(is_file_in_archive extract_file_from_archive extract_single_file extract_thumbnail generate_thumbnail get_filelist is_cbw parse_cbw_urls cbw_content_digest detect_cbw_image validate_cbw_image validate_public_http_url verify_public_http_peer);
+  qw(is_file_in_archive extract_file_from_archive extract_single_file extract_thumbnail generate_thumbnail atomic_write_thumbnail copy_thumbnail get_filelist is_cbw parse_cbw_urls cbw_content_digest detect_cbw_image validate_cbw_image validate_public_http_url verify_public_http_peer);
 
 use constant CBW_MAX_XML_BYTES      => 1024 * 1024;
 use constant CBW_MAX_URL_BYTES      => 8192;
@@ -58,7 +61,7 @@ my %CBW_URL_CACHE;
 
 sub is_pdf {
     my ( $filename, $dirs, $suffix ) = fileparse( $_[0], qr/\.[^.]*/ );
-    return ( $suffix eq ".pdf" );
+    return ( lc($suffix) eq ".pdf" );
 }
 
 # CBW (ComicBookWeb) files are XML metadata files that reference remote page images by URL.
@@ -494,19 +497,32 @@ sub _fully_decode_cbw_image ( $body, $expected_width, $expected_height ) {
 # use a resizer to make a thumbnail, height = 500px (view in index is 280px tall)
 # If use_hq is true, highest-quality resizing will be used (if the resizer support different quality levels).
 # $format should be "avif", "jxl", or "jpg".
-sub generate_thumbnail ( $data, $thumb_path, $use_hq, $format ) {
+sub atomic_write_thumbnail ($data, $thumb_path, $before_publish = undef) {
+    die "Thumbnail decoder produced no image.\n" unless defined($data) && length($data);
+    my $temp = File::Temp->new(DIR => dirname($thumb_path), TEMPLATE => '.thumbnail-XXXXXX', UNLINK => 1);
+    binmode($temp);
+    print {$temp} $data or die "Cannot write thumbnail: $!\n";
+    close($temp) or die "Cannot close thumbnail: $!\n";
+    chmod 0644, "$temp" or die "Cannot set thumbnail permissions: $!\n";
+    $before_publish->() if $before_publish;
+    rename "$temp", $thumb_path or die "Cannot publish thumbnail: $!\n";
+    return $thumb_path;
+}
+
+sub copy_thumbnail ($source, $target) {
+    open my $fh, '<:raw', $source or die "Cannot read thumbnail: $!\n";
+    local $/;
+    my $data = <$fh>;
+    close $fh or die "Cannot close thumbnail: $!\n";
+    return atomic_write_thumbnail($data, $target);
+}
+
+sub generate_thumbnail ( $data, $thumb_path, $use_hq, $format, $before_publish = undef ) {
     my $quality = 50;
     $quality = 80 if $use_hq;
 
     my $resized = get_resizer()->resize_thumbnail( $data, $quality, $use_hq, $format );
-    if ( defined($resized) ) {
-        open my $fh, '>:raw', $thumb_path or die "Cannot write to '$thumb_path': $!";
-        print $fh $resized;
-        close($fh);
-    } else {
-        my $logger = get_logger( "Archive", "lanraragi" );
-        $logger->debug("Couldn't create thumbnail!");
-    }
+    return atomic_write_thumbnail($resized, $thumb_path, $before_publish);
 }
 
 # Extracts a thumbnail from the specified archive ID and page. Returns the path to the thumbnail.
@@ -514,6 +530,11 @@ sub generate_thumbnail ( $data, $thumb_path, $use_hq, $format ) {
 # Specify $set_cover if you want the given page to be placed as the cover thumbnail instead.
 # Thumbnails will be generated at low quality by default unless you specify use_hq=1.
 sub extract_thumbnail ( $thumbdir, $id, $page, $set_cover, $use_hq ) {
+    return LANraragi::Utils::ImagePipeline::run_sync({operation => 'thumbnail',
+        args => [$thumbdir, $id, $page, $set_cover, $use_hq]});
+}
+
+sub _extract_thumbnail ( $thumbdir, $id, $page, $set_cover, $use_hq ) {
 
     my $logger = get_logger( "Archive", "lanraragi" );
 
@@ -528,9 +549,12 @@ sub extract_thumbnail ( $thumbdir, $id, $page, $set_cover, $use_hq ) {
 
     my $redis = LANraragi::Model::Config->get_redis;
     my $file  = get_archive_path( $redis, $id );
+    my $file_record = $redis->hget($id, "file");
 
     # Get first image from archive using filelist
     my @filelist        = get_filelist($file, $id);
+    my $generation = get_generation($id);
+    my @source_stamp = stat($file);
     my $requested_image = $filelist[ $page > 0 ? $page - 1 : 0 ];
 
     die "Requested image not found: $id page $page" unless $requested_image;
@@ -559,14 +583,25 @@ sub extract_thumbnail ( $thumbdir, $id, $page, $set_cover, $use_hq ) {
         # That way, no need to repeat a costly extraction later.
         my $shasum = shasum_str( $arcimg, 1 );
         $logger->debug("Setting thumbnail hash: $shasum");
-        $redis->hset( $id, "thumbhash", $shasum );
-        $redis->quit();
     }
 
     # Thumbnail generation
     no warnings 'experimental::try';
     try {
-        generate_thumbnail( $arcimg, $thumbname, $use_hq, $format );
+        generate_thumbnail($arcimg, $thumbname, $use_hq, $format, sub {
+            my @current_stamp = stat($file);
+            die "Archive changed during thumbnail generation\n" unless is_current_generation($id, $generation)
+                && @current_stamp && join(':', @current_stamp[0, 1, 7, 9, 10]) eq join(':', @source_stamp[0, 1, 7, 9, 10]);
+        });
+        if ($set_cover) {
+            my $publish_hash = <<'LUA';
+if redis.call('HGET', ARGV[1], 'file') ~= ARGV[2] then return 0 end
+redis.call('HSET', ARGV[1], 'thumbhash', ARGV[3])
+return 1
+LUA
+            evalsha_cached($redis, 'publish_thumbnail_hash', $publish_hash, $id, $file_record, shasum_str($arcimg, 1));
+        }
+        $redis->quit();
     } catch ($e) {
         $logger->error("Thumbnail generation failed for archive '$file' entry '$requested_image' -> '$thumbname': $e");
         die $e;
@@ -605,8 +640,66 @@ sub get_filelist ( $archive, $arcid, $force = 0, $cache_redis_override = undef, 
         if ( defined $cached && length $cached ) {
             my $list = eval { thaw($cached) };
             if ( ref $list eq 'ARRAY' && @$list ) {
+                my %seen;
+                my @unique = grep { !$seen{$_}++ } @$list;
+                if (@unique != @$list) {
+                    # Repair historical cover/credit overlap without changing IDs
+                    # or human metadata. Page-number thumbnails must be rebuilt.
+                    my %positions;
+                    @positions{@unique} = (1 .. scalar @unique);
+                    my %mapping = map { ($_ + 1) => $positions{$list->[$_]} } 0 .. $#$list;
+                    my $repair = <<'LUA';
+if redis.call('HGET', ARGV[1], 'pagefiles') ~= ARGV[2] then return 0 end
+local mapping = cjson.decode(ARGV[4])
+local progress = tonumber(redis.call('HGET', ARGV[1], 'progress') or '0')
+if progress and progress > 0 then
+    local mapped = progress >= tonumber(ARGV[6]) and tonumber(ARGV[5])
+        or mapping[tostring(progress)]
+    if mapped then redis.call('HSET', ARGV[1], 'progress', mapped) end
+end
+local toc = redis.call('HGET', ARGV[1], 'toc')
+if toc then
+    local ok, entries = pcall(cjson.decode, toc)
+    if ok and type(entries) == 'table' then
+        local result = {}
+        for page = 1, tonumber(ARGV[6]) do
+            local old = tostring(page)
+            local mapped = mapping[old]
+            if mapped and entries[old] and not result[tostring(mapped)] then
+                result[tostring(mapped)] = entries[old]
+            end
+        end
+        redis.call('HSET', ARGV[1], 'toc', cjson.encode(result))
+    end
+end
+local stamps = redis.call('HGET', ARGV[1], 'stamps')
+if stamps then
+    local ok, ids = pcall(cjson.decode, stamps)
+    if ok and type(ids) == 'table' then
+        for _, key in ipairs(ids) do
+            if redis.call('HGET', key, 'archive_id') == ARGV[1] then
+                local old = redis.call('HGET', key, 'page') or string.match(key, '^STAMPS_(%d+)_')
+                if mapping[old] then redis.call('HSET', key, 'page', mapping[old]) end
+            end
+        end
+    end
+end
+redis.call('HSET', ARGV[1], 'pagefiles', ARGV[3], 'pagecount', ARGV[5],
+    'pagefiles_mapping', ARGV[4], 'pagefiles_mapping_version', ARGV[7])
+return 1
+LUA
+                    my $repaired = evalsha_cached($cache_redis, 'repair_duplicate_pagefiles', $repair,
+                        $arcid, $cached, nfreeze(\@unique), encode_json(\%mapping), scalar(@unique), scalar(@$list), sha256_hex(nfreeze(\@unique)));
+                    return get_filelist($archive, $arcid, $force, $cache_redis_override, $clear_cache, $logger_override)
+                        unless $repaired;
+                    require LANraragi::Utils::PageSide;
+                    LANraragi::Utils::PageSide::clear_first_spread_start_detection($cache_redis, $arcid);
+                    $clear_cache ? $clear_cache->($arcid) : clear_by_id($arcid);
+                    my $thumbdir = LANraragi::Model::Config->get_thumbdir;
+                    remove_tree("$thumbdir/" . substr($arcid, 0, 2) . "/$arcid");
+                }
                 eval { $cache_redis->quit };
-                return @$list;
+                return @unique;
             }
         }
     }
@@ -667,6 +760,30 @@ sub get_filelist ( $archive, $arcid, $force = 0, $cache_redis_override = undef, 
             die $open_filename_err;
         }
 
+        # Registered archives keep the rule captured at import. A legacy
+        # archive has no snapshot and must retain all of its existing pages.
+        # Unregistered scans use the current rule (including standalone use).
+        my $ignored_re;
+        my $ignored_pattern;
+        if ( $cache_redis && $arcid ) {
+            my $registered = eval { $cache_redis->exists($arcid) };
+            if ($@) {
+                $logger->warn("Could not read archive ignore rule; preserving all pages");
+                $ignored_pattern = '';
+            } elsif ($registered) {
+                my $stored = eval { $cache_redis->hget( $arcid, 'pagefiles_ignore_pattern' ) };
+                $ignored_pattern = defined($stored) ? redis_decode($stored) : '';
+            } else {
+                $ignored_pattern = LANraragi::Model::Config->get_ignoredfiles;
+            }
+        } else {
+            $ignored_pattern = LANraragi::Model::Config->get_ignoredfiles;
+        }
+        if ( defined $ignored_pattern && $ignored_pattern ne '' ) {
+            $ignored_re = eval { qr/$ignored_pattern/ };
+            $logger->warn("Invalid regex in Exclude files in Archives, ignoring it: $@") unless defined $ignored_re;
+        }
+
         my $e = Archive::Libarchive::Entry->new;
 
         # Lazily constructed only when the first Apple-signature-like path is encountered.
@@ -680,6 +797,12 @@ sub get_filelist ( $archive, $arcid, $force = 0, $cache_redis_override = undef, 
             my $filename = $e->pathname;
 
             unless ( is_image($filename) ) {
+                $r->read_data_skip;
+                next;
+            }
+
+            if ( is_ignored_path( $filename, $ignored_re ) ) {
+                $logger->debug("Ignoring $filename (matches excluded file regex)");
                 $r->read_data_skip;
                 next;
             }
@@ -702,11 +825,11 @@ sub get_filelist ( $archive, $arcid, $force = 0, $cache_redis_override = undef, 
 
     # Move front cover pages to the start of a gallery, and miscellaneous pages such as translator credits to the end.
     my @cover_pages  = grep { /^(?!.*(back|end|rear|recover|discover)).*cover.*/i } @files;
-    my @credit_pages = grep { /^end_card_save_file|notes\.[^\.]*$|note\.[^\.]*$|^artist_info|credit|^999.*/i } @files;
+    my %cover_hash  = map { $_ => 1 } @cover_pages;
+    my @credit_pages = grep { !$cover_hash{$_} && /^end_card_save_file|notes\.[^\.]*$|note\.[^\.]*$|^artist_info|credit|^999.*/i } @files;
 
     # Get all the leftover pages
     my %credit_hash = map  { $_ => 1 } @credit_pages;
-    my %cover_hash  = map  { $_ => 1 } @cover_pages;
     my @other_pages = grep { !$credit_hash{$_} && !$cover_hash{$_} } @files;
     @files = ( @cover_pages, @other_pages, @credit_pages );
 
@@ -773,6 +896,13 @@ sub is_apple_signature_like_path ($path) {
     return 0;
 }
 
+# Check if the in-archive path matches the compiled "Exclude files in Archives" regex.
+# An undefined regex matches nothing.
+sub is_ignored_path ( $path, $regex ) {
+    return 0 unless defined $regex;
+    return ( redis_decode( $path // '' ) =~ $regex ) ? 1 : 0;
+}
+
 # Uses libarchive::peek to figure out if $archive contains $file.
 # Returns the exact in-archive path of the file if it exists, undef otherwise.
 sub is_file_in_archive ( $archive, $wantedname ) {
@@ -797,12 +927,11 @@ sub is_file_in_archive ( $archive, $wantedname ) {
     my @files = $peek->files;
 
     for my $file (@files) {
-        $logger->debug( "Found file " . Dumper($file) );
         my ( $name, $path, $suffix ) = fileparse( $file, qr/\.[^.]*/ );
 
         # If the end of the file contains $wantedname we're good
-        if ( "$name$suffix" =~ /$wantedname$/ ) {
-            $logger->debug("OK!");
+        if ( "$name$suffix" =~ /\Q$wantedname\E$/ ) {
+            $logger->debug( "Found matching file " . Dumper($file) );
             $found = $file;
             last;
         }
@@ -817,6 +946,12 @@ sub extract_single_file_to_file ( $archive, $filepath, $destination ) {
 
     my $logger = get_logger( "Archive", "lanraragi" );
 
+    die "Invalid archive member path\n"
+      if !defined $filepath
+      || !length($filepath)
+      || $filepath =~ /[\x00\\]/
+      || $filepath =~ m{\A/|\A[A-Za-z]:|(?:^|/)\.\.(?:/|\z)};
+
     my $outfile = "$destination/$filepath";
     $logger->debug("Output for single file extraction: $outfile");
 
@@ -826,7 +961,7 @@ sub extract_single_file_to_file ( $archive, $filepath, $destination ) {
 
     my $contents = extract_single_file( $archive, $filepath );
 
-    open( my $fh, '>', $outfile )
+    open( my $fh, '>:raw', $outfile )
       or die "Could not open file '$outfile' $!";
     print $fh $contents;
     close $fh;

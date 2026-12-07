@@ -241,6 +241,7 @@ The base architecture is as follows:
 |  |- dirname  <- Content directory
 |  |- thumbdir <- Thumbnail directory  
 |  |- tempmaxsize <- Temp folder max size 
+|  |- ignoredfiles <- Regex snapshotted for new ordinary archives; validated uploads retain every page
 |  |- enableresize <- Whether automatic image resizing is enabled  
 |  |- sizethreshold <- Auto-resizing threshold
 |  |- readerquality <- Auto-resizing quality

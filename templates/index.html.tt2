@@ -158,12 +158,10 @@
 							<a href="#" class="fa fa-3x fa-chevron-left carousel-prev"></a>
 							<a href="#" class="fa fa-3x fa-chevron-right carousel-next"></a>
 							<div class="swiper-wrapper"></div>
-							<div id="carousel-loading"
-								style="height: 344px; display:flex; justify-content: center; align-items: center;">
+							<div id="carousel-loading" style="display:none;">
 								<i class="fa fa-4x fa-stroopwafel fa-spin"></i>
 							</div>
-							<div id="carousel-empty"
-								style="height: 344px; display: flex; justify-content: center; align-items: center; flex-direction: column;">
+							<div id="carousel-empty" style="display:none;">
 								<i class="fa fa-4x fa-glasses"></i>
 								<span id="carousel-empty-text" style="margin-top: 12px;">[% c.lh("No results here.") %]</span>
 							</div>
@@ -175,7 +173,7 @@
 			<div class="table-options" style="display: none;">
 				<div class="thumbnail-options">[% c.lh("Sort by:") %]
 					<select class="favtag-btn" id="namespace-sortby">
-						<option selected value="title">[% c.lh("Title") %]</option>
+						<option value="title">[% c.lh("Title") %]</option>
 						<option selected value="date_added">[% c.lh("Date") %]</option>
 					</select>
 					<a class="fa fa-sort-alpha-down fa-2x table-option" id="order-sortby" href="#"
@@ -183,11 +181,9 @@
 				</div>			
 				<div class="compact-options">[% c.lh("Columns:") %]
 					<select class="favtag-btn" id="columnCount">
-						<script>  
-							for (let i = 1; i <= 20; i++) {  
-								document.write(`<option value="${i}">${i}</option>`);  
-							}  
-						</script> 
+						[% FOREACH i IN [1..20] %]
+						<option value="[% i %]">[% i %]</option>
+						[% END %]
 					</select>
 				</div>
 				<div style="margin-left:auto">[% c.lh("Go to Page:") %]

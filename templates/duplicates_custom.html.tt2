@@ -76,8 +76,9 @@
 
         <p class="dupes-evidence-note">[% c.lh("Cover similarity does not prove duplicate content. Verification compares every image byte, including repeated images; page order and non-image metadata are not checked. Nothing is deleted automatically.") %]</p>
         <div id="dupes-review-shell">
+            <div id="dupes-load-status" role="status" style="display:none;">[% c.lh("Loading pairs...") %]</div>
             <main id="dupes-active-stage">
-                <div id="dupes-list">[% c.lh("Loading pairs...") %]</div>
+                <div id="dupes-list"><div class="dupes-loading">[% c.lh("Loading pairs...") %]</div></div>
             </main>
             <aside id="dupes-queue-rail">
                 <div class="dupes-queue-header">

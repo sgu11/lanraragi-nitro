@@ -3,7 +3,7 @@
         <h2 class="ih"> [% c.lh("Thumbnail Directory") %] </h2>
     </td>
     <td class="config-td">
-        <input class="stdinput" style="width:100%" maxlength="255" size="20" value="[% thumbdir %]" name="thumbdir"
+        <input class="stdinput" style="width:100%" maxlength="255" size="20" value="[% thumbdir | html %]" name="thumbdir"
             type="text" [% IF forcedthumbdir %] disabled title="This option is enforced by an environment variable." [%
             END %]>
         <br> [% c.lh("Directory where the archive thumbnails will be located. It will be created if it doesn't exist.") %]
@@ -111,7 +111,7 @@
         <h2 class="ih"> [% c.lh("Excluded Namespaces") %] </h2>
     </td>
     <td class="config-td">
-        <input class="stdinput" style="width:100%" maxlength="255" size="20" value="[% excludednamespaces %]"
+        <input class="stdinput" style="width:100%" maxlength="255" size="20" value="[% excludednamespaces | html %]"
             name="excludednamespaces" type="text">
         <br>[% c.lh("Comma-separated list of tag namespaces to exclude from search suggestions and tag statistics.") %]
         <br>[% c.lh("Clients will use this list to filter out noisy tags from autocomplete and tag clouds.") %]
@@ -125,7 +125,7 @@
     <td class="config-td">
         <input id="tagruleson" name="tagruleson" class="fa" type="checkbox" [% IF tagruleson %]checked[% END %]>
         <br>
-        <textarea class="stdinput" size="20" style='width:100%; height:196px' name="tagrules">[% tagrules %]</textarea>
+        <textarea class="stdinput" size="20" style='width:100%; height:196px' name="tagrules">[% tagrules | html %]</textarea>
         <br>[% c.lh("When tagging archives using Plugins, the rules specified here will be applied to the tags before saving them to the database.") %]
         <br>[% c.lh("Split rules with linebreaks.") %]
         <br>[% c.lh("<b>-tag | tag</b> : removes the tag (like a blacklist)") %]

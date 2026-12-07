@@ -40,24 +40,28 @@ export function createBatchArchiveLoader({ request, publish, complete, failed, c
             let checked;
             if (selection !== null) {
                 const ids = validBatchSelection(selection);
-                const tanks = await pool(ids.filter((id) => tankPattern.test(id)), (id) => request(`/api/tankoubons/${id}`, { signal }));
+                const directIds = ids.filter((id) => archivePattern.test(id));
+                const initial = await pool(ids, (id) => request(tankPattern.test(id)
+                    ? `/api/tankoubons/${id}` : `/api/archives/${id}/metadata`, { signal }));
                 if (!current()) return;
+                const tanks = initial.filter((_result, index) => tankPattern.test(ids[index]));
+                const directArchives = initial.filter((_result, index) => archivePattern.test(ids[index]));
                 const archiveIds = validBatchSelection([
-                    ...ids.filter((id) => archivePattern.test(id)),
+                    ...directIds,
                     ...tanks.flatMap((tank) => Array.isArray(tank?.archives) ? tank.archives : []),
                 ]).filter((id) => archivePattern.test(id));
-                archives = await pool(archiveIds, (id) => request(`/api/archives/${id}/metadata`, { signal }));
+                const directSet = new Set(directIds);
+                const remainingIds = archiveIds.filter((id) => !directSet.has(id));
+                archives = directArchives.concat(await pool(remainingIds, (id) => request(`/api/archives/${id}/metadata`, { signal })));
                 checked = new Set(archiveIds);
             } else {
-                archives = await request("/api/archives", { signal });
-                if (!current()) return;
-                checked = new Set();
-                try {
-                    const ids = await request("/api/archives/untagged", { signal });
-                    checked = new Set(validBatchSelection(ids));
-                } catch (error) {
+                const untagged = request("/api/archives/untagged", { signal }).catch((error) => {
                     failures.push(error);
-                }
+                    return [];
+                });
+                const [allArchives, ids] = await Promise.all([request("/api/archives", { signal }), untagged]);
+                archives = allArchives;
+                checked = new Set(validBatchSelection(ids));
             }
             if (!current()) return;
             const seen = new Set();
@@ -66,7 +70,7 @@ export function createBatchArchiveLoader({ request, publish, complete, failed, c
                 seen.add(archive.arcid);
                 return true;
             });
-            publish(rows, checked);
+            publish(rows, checked, selection);
             if (failures.length) failed(failures[0]);
         } catch (error) {
             if (current()) failed(error);

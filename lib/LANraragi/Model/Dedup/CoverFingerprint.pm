@@ -102,25 +102,30 @@ sub pick_cover_page {
             my $buf = do { local $/; <$fh> };
             close $fh;
 
-            my $img = LANraragi::Utils::Vips::new_from_buffer($buf);
-            my $w = LANraragi::Utils::Vips::width($img);
-            my $h = LANraragi::Utils::Vips::height($img);
+            my ($img, $thumb_img);
+            my $score_ok = eval {
+                $img = LANraragi::Utils::Vips::new_from_buffer($buf);
+                my $w = LANraragi::Utils::Vips::width($img);
+                my $h = LANraragi::Utils::Vips::height($img);
 
-            # Resize small for entropy calculation
-            my $thumb_buf = LANraragi::Utils::Vips::stretch_resize($buf, 64, 64);
-            my ($pixel_bytes, $pixel_len) = LANraragi::Utils::Vips::read_pixels(
-                LANraragi::Utils::Vips::new_from_buffer($thumb_buf)
-            );
-            my @pixels = unpack("C*", $pixel_bytes);
+                # stretch_resize returns a VipsImage handle directly (not an encoded buffer)
+                $thumb_img = LANraragi::Utils::Vips::stretch_resize($buf, 64, 64);
+                my ($pixel_bytes, $pixel_len) = LANraragi::Utils::Vips::read_pixels($thumb_img);
+                my @pixels = unpack("C*", $pixel_bytes);
 
-            my ($score, $aspect, $entropy) = _score_cover_page($w, $h, \@pixels);
-            LANraragi::Utils::Vips::unref_image($img);
+                my ($score, $aspect, $entropy) = _score_cover_page($w, $h, \@pixels);
 
-            if ($score > $best_score) {
-                $best_score = $score;
-                $best_idx   = $i;
-                $best_page  = $page_file;
-            }
+                if ($score > $best_score) {
+                    $best_score = $score;
+                    $best_idx   = $i;
+                    $best_page  = $page_file;
+                }
+                1;
+            };
+            my $err = $@;
+            eval { LANraragi::Utils::Vips::unref_image($thumb_img) if $thumb_img; 1; };
+            eval { LANraragi::Utils::Vips::unref_image($img)       if $img;       1; };
+            die $err if !$score_ok && $err;
         };
         _unlink_temp($extracted, $extracted_dir) if $extracted || $extracted_dir;
     }

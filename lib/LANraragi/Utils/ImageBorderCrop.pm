@@ -13,7 +13,7 @@ use LANraragi::Utils::Vips ();
 use Exporter 'import';
 our @EXPORT_OK = qw(CROP_ALGORITHM_VERSION crop_blank_borders crop_blank_borders_vips detect_crop_bounds);
 
-use constant CROP_ALGORITHM_VERSION => 6;
+use constant CROP_ALGORITHM_VERSION => 7;
 use constant EDGE_LIGHT_BACKGROUND_MIN => 191;
 use constant EDGE_DARK_BACKGROUND_MAX  => 64;
 use constant EDGE_IGNORE_PIXELS     => 2;
@@ -228,11 +228,12 @@ sub _edge_scan_positions ( $orig_width, $orig_height, $side ) {
     return reverse( $min_y .. $orig_height - $ignore - 1 );
 }
 
-sub _detect_edge_boundary ( $pixel_at, $orig_width, $orig_height, $side ) {
+sub _detect_edge_trim ( $pixel_at, $orig_width, $orig_height, $side, $required_mode = undef ) {
     my @background = _edge_background_channels( $pixel_at, $orig_width, $orig_height, $side );
     return unless @background;
     my $background_mode = _edge_background_mode(@background);
     return unless defined $background_mode;
+    return if defined $required_mode && $background_mode ne $required_mode;
 
     my $run = 0;
     for my $position ( _edge_scan_positions( $orig_width, $orig_height, $side ) ) {
@@ -241,9 +242,12 @@ sub _detect_edge_boundary ( $pixel_at, $orig_width, $orig_height, $side ) {
         if ( $bad_ratio > EDGE_ALLOWED_BAD_RATIO ) {
             $run++;
             if ( $run >= EDGE_NONBLANK_RUN ) {
-                return $side eq "left" || $side eq "top"
-                  ? $position - $run + 1
-                  : $position + $run - 1;
+                my $trim =
+                    $side eq "left" || $side eq "top" ? $position - $run + 1
+                  : $side eq "right" ? $orig_width - $position - $run
+                  : $orig_height - $position - $run;
+                return if $trim < MIN_CROP_PIXELS;
+                return ( $trim, $background_mode );
             }
         } else {
             $run = 0;
@@ -258,24 +262,37 @@ sub _detect_crop_bounds_from_pixels ( $pixel_at, $orig_width, $orig_height ) {
     return if $orig_width < EDGE_IGNORE_PIXELS * 2 + 3 || $orig_height < EDGE_IGNORE_PIXELS * 2 + 3;
     return if $orig_width > $orig_height;
 
-    my ( $left, $top, $right, $bottom ) = ( 0, 0, $orig_width, $orig_height );
-
-    my $left_boundary = _detect_edge_boundary( $pixel_at, $orig_width, $orig_height, "left" );
-    $left = $left_boundary if defined $left_boundary && $left_boundary >= MIN_CROP_PIXELS;
-
-    my $right_boundary = _detect_edge_boundary( $pixel_at, $orig_width, $orig_height, "right" );
-    if ( defined $right_boundary && $orig_width - ( $right_boundary + 1 ) >= MIN_CROP_PIXELS ) {
-        $right = $right_boundary + 1;
+    my ( %trim, %dark_inset );
+    for my $side (qw(left right top bottom)) {
+        my ( $pixels, $mode ) = _detect_edge_trim( $pixel_at, $orig_width, $orig_height, $side );
+        $trim{$side} = $pixels // 0;
+        # The retry's own edge guard should skip the rest of the dark strip.
+        $dark_inset{$side} = ( $mode // "" ) eq "dark" ? $pixels - EDGE_IGNORE_PIXELS : 0;
     }
 
-    my $top_boundary = _detect_edge_boundary( $pixel_at, $orig_width, $orig_height, "top" );
-    $top = $top_boundary if defined $top_boundary && $top_boundary >= MIN_CROP_PIXELS;
-
-    my $bottom_boundary = _detect_edge_boundary( $pixel_at, $orig_width, $orig_height, "bottom" );
-    if ( defined $bottom_boundary && $orig_height - ( $bottom_boundary + 1 ) >= MIN_CROP_PIXELS ) {
-        $bottom = $bottom_boundary + 1;
+    # A perpendicular dark strip can make every line of a light margin look
+    # occupied. Retry missed light edges within the confirmed dark trims.
+    if ( $dark_inset{left} || $dark_inset{right} ) {
+        my $width = $orig_width - $dark_inset{left} - $dark_inset{right};
+        my $inside = sub ( $x, $y ) { return $pixel_at->( $x + $dark_inset{left}, $y ); };
+        for my $side (qw(top bottom)) {
+            next if $trim{$side};
+            my ($pixels) = _detect_edge_trim( $inside, $width, $orig_height, $side, "light" );
+            $trim{$side} = $pixels // 0;
+        }
+    }
+    if ( $dark_inset{top} || $dark_inset{bottom} ) {
+        my $height = $orig_height - $dark_inset{top} - $dark_inset{bottom};
+        my $inside = sub ( $x, $y ) { return $pixel_at->( $x, $y + $dark_inset{top} ); };
+        for my $side (qw(left right)) {
+            next if $trim{$side};
+            my ($pixels) = _detect_edge_trim( $inside, $orig_width, $height, $side, "light" );
+            $trim{$side} = $pixels // 0;
+        }
     }
 
+    my ( $left, $top )     = @trim{qw(left top)};
+    my ( $right, $bottom ) = ( $orig_width - $trim{right}, $orig_height - $trim{bottom} );
     return if $right <= $left || $bottom <= $top;
 
     my $bounds = {
@@ -367,36 +384,80 @@ sub _detect_crop_bounds_vips_result ($image) {
     return ( "crop", $bounds );
 }
 
-sub _crop_blank_borders_vips_result ( $content, $format = "jpg" ) {
+sub _crop_blank_borders_vips_result ( $content, $format = "jpg", $opts = undef ) {
     no warnings 'experimental::try';
 
     return ( "fallback", undef ) unless LANraragi::Utils::Vips::is_vips_loaded();
+
+    my $meta             = ( ref($opts) eq 'HASH' && ref( $opts->{meta} ) eq 'HASH' ) ? $opts->{meta} : undef;
+    my $min_area_savings = ( ref($opts) eq 'HASH' ) ? $opts->{min_area_savings} : undef;
+    my $resize_opts      = ( ref($opts) eq 'HASH' && ref( $opts->{resize} ) eq 'HASH' ) ? $opts->{resize} : undef;
 
     my $status = "fallback";
     my $cropped;
     my $image;
     my $cropped_image;
+    my $resized_image;
     my $ok = eval {
         LANraragi::Utils::Vips::init("LANraragi");
         $image = LANraragi::Utils::Vips::new_from_buffer($content);
+        my $orig_width  = LANraragi::Utils::Vips::width($image);
+        my $orig_height = LANraragi::Utils::Vips::height($image);
         my $bounds;
         ( $status, $bounds ) = _detect_crop_bounds_vips_result($image);
         if ( $status eq "crop" ) {
-            $cropped_image = LANraragi::Utils::Vips::crop(
-                $image,
-                $bounds->{x},
-                $bounds->{y},
-                $bounds->{width},
-                $bounds->{height}
-            );
-            $cropped = LANraragi::Utils::Vips::write_to_buffer( $cropped_image, "." . _normalize_format($format), 95 );
+            my $orig_area    = ( $orig_width && $orig_height ) ? $orig_width * $orig_height : 0;
+            my $cropped_area = $bounds->{width} * $bounds->{height};
+            my $area_savings = ( $orig_area > 0 && $cropped_area < $orig_area )
+              ? ( 1 - ( $cropped_area / $orig_area ) )
+              : 0;
+            $meta->{area_savings} = $area_savings if $meta;
+
+            if ( defined $min_area_savings && $area_savings < $min_area_savings ) {
+                $meta->{below_min_savings} = 1 if $meta;
+                $status = "nocrop";
+            } else {
+                $cropped_image = LANraragi::Utils::Vips::crop(
+                    $image,
+                    $bounds->{x},
+                    $bounds->{y},
+                    $bounds->{width},
+                    $bounds->{height}
+                );
+
+                # Fuse display resize into the same libvips pipeline to avoid
+                # encoding JPEG Q=95 and immediately decoding/re-encoding again.
+                my $out_image = $cropped_image;
+                my $out_ext   = "." . _normalize_format($format);
+                my $out_qual  = 95;
+                if ( $resize_opts && ( $resize_opts->{size} // 0 ) > 0 ) {
+                    my $cw    = $bounds->{width};
+                    my $ch    = $bounds->{height};
+                    my $limit = $resize_opts->{size};
+                    if ( $cw > $limit || $cw * $ch > 16_000_000 ) {
+                        my $ratio = $limit / $cw;
+                        $ratio = 1 if $ratio > 1;
+                        my $pixel_ratio = sqrt( 16_000_000 / ( $cw * $ch ) );
+                        $ratio = $pixel_ratio if $pixel_ratio < $ratio;
+                        my $ret = LANraragi::Utils::Vips::vips_resize( $cropped_image, \$resized_image, $ratio, undef );
+                        die "Error resizing cropped image: " . LANraragi::Utils::Vips::fetch_and_clear_error() . "\n"
+                          if $ret != 0;
+                        $out_image = $resized_image;
+                        $out_ext   = '.jpg';
+                        $out_qual  = $resize_opts->{quality} // 85;
+                    }
+                    $meta->{resized} = 1 if $meta;
+                }
+                $cropped = LANraragi::Utils::Vips::write_to_buffer( $out_image, $out_ext, $out_qual );
+            }
         }
         1;
     };
     my $error = $@;
 
+    eval { LANraragi::Utils::Vips::unref_image($resized_image) if $resized_image; 1 };
     eval { LANraragi::Utils::Vips::unref_image($cropped_image) if $cropped_image; 1 };
-    eval { LANraragi::Utils::Vips::unref_image($image) if $image; 1 };
+    eval { LANraragi::Utils::Vips::unref_image($image)         if $image;         1 };
 
     if ( !$ok || $error ) {
         _debug("libvips border crop failed: $error");
@@ -406,26 +467,50 @@ sub _crop_blank_borders_vips_result ( $content, $format = "jpg" ) {
     return ( $status, $cropped );
 }
 
-sub crop_blank_borders_vips ( $content, $format = "jpg" ) {
-    my ( $status, $cropped ) = _crop_blank_borders_vips_result( $content, $format );
+sub crop_blank_borders_vips ( $content, $format = "jpg", $opts = undef ) {
+    my ( $status, $cropped ) = _crop_blank_borders_vips_result( $content, $format, $opts );
     return $cropped if $status eq "crop";
     return;
 }
 
-sub crop_blank_borders ( $content, $format = "jpg" ) {
+sub crop_blank_borders ( $content, $format = "jpg", $opts = undef ) {
     no warnings 'experimental::try';
 
-    my ( $vips_status, $vips_cropped ) = _crop_blank_borders_vips_result( $content, $format );
+    my ( $vips_status, $vips_cropped ) = _crop_blank_borders_vips_result( $content, $format, $opts );
     return $vips_cropped if $vips_status eq "crop";
     return if $vips_status eq "nocrop";
 
-    my $bounds = detect_crop_bounds($content);
-    return unless $bounds;
+    my $meta             = ( ref($opts) eq 'HASH' && ref( $opts->{meta} ) eq 'HASH' ) ? $opts->{meta} : undef;
+    my $min_area_savings = ( ref($opts) eq 'HASH' ) ? $opts->{min_area_savings} : undef;
 
     my $cropped = eval {
         require Image::Magick;
         my $image = _decode_first_frame($content);
         return unless $image;
+
+        my ( $orig_width, $orig_height ) = $image->Get( "width", "height" );
+        return unless $orig_width && $orig_height;
+        return if $orig_width < EDGE_IGNORE_PIXELS * 2 + 3 || $orig_height < EDGE_IGNORE_PIXELS * 2 + 3;
+
+        my $pixel_at = sub ( $x, $y ) {
+            return if $x < 0 || $y < 0 || $x >= $orig_width || $y >= $orig_height;
+            my @pixel = $image->GetPixel( x => $x, y => $y );
+            return unless @pixel;
+            return map { _normalize_channel($_) } @pixel[ 0 .. min( 2, $#pixel ) ];
+        };
+        my $bounds = _detect_crop_bounds_from_pixels( $pixel_at, $orig_width, $orig_height );
+        return unless $bounds;
+
+        my $orig_area    = $orig_width * $orig_height;
+        my $cropped_area = $bounds->{width} * $bounds->{height};
+        my $area_savings = ( $orig_area > 0 && $cropped_area < $orig_area )
+          ? ( 1 - ( $cropped_area / $orig_area ) )
+          : 0;
+        $meta->{area_savings} = $area_savings if $meta;
+        if ( defined $min_area_savings && $area_savings < $min_area_savings ) {
+            $meta->{below_min_savings} = 1 if $meta;
+            return;
+        }
 
         my $geometry = sprintf(
             "%dx%d+%d+%d",

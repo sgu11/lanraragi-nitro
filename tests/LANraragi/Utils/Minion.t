@@ -83,26 +83,15 @@ my $restore_task = $IngestTaskMinion::tasks{restore_backup};
 ok($restore_task, 'restore task registered');
 
 {
-    my @lock_args;
-    local *LANraragi::Utils::Minion::exec_with_lock_pure = sub {
-        @lock_args = @_;
-        return ( 0, undef );
-    };
-
+    local *LANraragi::Model::Backup::restore_job = sub { die "Another backup restore is already running.\n" };
     my $job = IngestTaskJob->new('inactive');
-    $restore_task->( $job, '{}' );
-    is_deeply( $lock_args[0], ['database-restore'], 'restore uses a dedicated global lock' );
-    is( $lock_args[3], 86400, 'restore lock covers long-running restores' );
-    like( $job->{failed}{error}, qr/Another backup restore is already running/, 'concurrent restore is rejected' );
+    $restore_task->($job, '{}');
+    like($job->{failed}{error}, qr/Another backup restore is already running/, 'restore error is reported through Minion');
 }
 
 {
     my $restored;
-    local *LANraragi::Utils::Minion::exec_with_lock_pure = sub {
-        my ( undef, $callback ) = @_;
-        return ( 1, $callback->() );
-    };
-    local *LANraragi::Model::Backup::restore_from_JSON = sub {
+    local *LANraragi::Model::Backup::restore_job = sub {
         ( $restored ) = @_;
         return;
     };

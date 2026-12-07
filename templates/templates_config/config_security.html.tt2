@@ -52,7 +52,7 @@
         <h2 class="ih"> [% c.lh("API Key") %] </h2>
     </td>
     <td class="config-td">
-        <input id="apikey" class="stdinput" style="width:100%" maxlength="255" size="20" value="[% apikey %]"
+        <input id="apikey" class="stdinput" style="width:100%" maxlength="255" size="20" value="[% apikey | html %]"
             name="apikey" type="text">
         <br>[% c.lh("If you wish to use the Client API and have a password, you'll have to set a key here.") %]<br />
         [% c.lh("Empty keys will <b>not</b> work!") %]

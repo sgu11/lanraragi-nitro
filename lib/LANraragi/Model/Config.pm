@@ -37,14 +37,23 @@ if ( $ENV{LRR_REDIS_ADDRESS} ) {
 
     sub new {
         my ( $class, $redis, $db, $pid ) = @_;
-        return bless { redis => $redis, db => $db, pid => $pid }, $class;
+        return bless { redis => $redis, db => $db, pid => $pid, in_multi => 0 }, $class;
     }
 
     sub _lrr_redis_handle { return shift->{redis} }
     sub _lrr_redis_pid    { return shift->{pid} }
+    sub _lrr_in_multi     { return shift->{in_multi} }
+
+    sub _lrr_recover_if_wedged {
+        my ($self) = @_;
+        return 1 unless $self->{in_multi};
+        $self->{in_multi} = 0;
+        return eval { $self->{redis}->discard; 1 } ? 1 : 0;
+    }
 
     sub _lrr_close {
         my ($self) = @_;
+        $self->{in_multi} = 0;
         return $self->{redis}->quit();
     }
 
@@ -52,6 +61,25 @@ if ( $ENV{LRR_REDIS_ADDRESS} ) {
     # in many places; keeping this as a no-op preserves those call sites while
     # letting the per-process handle stay warm until reset_redis_handles().
     sub quit { return 1 }
+
+    sub multi {
+        my $self = shift;
+        my $res  = $self->{redis}->multi(@_);
+        $self->{in_multi} = 1;
+        return $res;
+    }
+
+    sub exec {
+        my $self = shift;
+        $self->{in_multi} = 0;
+        return $self->{redis}->exec(@_);
+    }
+
+    sub discard {
+        my $self = shift;
+        $self->{in_multi} = 0;
+        return $self->{redis}->discard(@_);
+    }
 
     sub AUTOLOAD {
         my $self = shift;
@@ -138,10 +166,13 @@ sub get_redis_internal {
     my $handle  = $REDIS_HANDLES{$db};
 
     if ($handle) {
-        return $handle if $handle->_lrr_redis_pid == $$;
+        if ( $handle->_lrr_redis_pid == $$ ) {
+            return $handle if $handle->_lrr_recover_if_wedged;
+            eval { $handle->_lrr_close(); 1 };
+        }
 
-        # Fork safety: child processes inherit the Perl hash and the parent's
-        # file descriptor, but must not reuse or QUIT the parent's socket.
+        # Fork safety or wedged-MULTI recovery: never reuse another PID's socket
+        # or a broken transaction handle.
         delete $REDIS_HANDLES{$db};
     }
 
@@ -299,6 +330,14 @@ sub get_replacedupe      { return &get_redis_conf( "replacedupe",     "0" ) }
 sub can_replacetitles    { return &get_redis_conf( "replacetitles",   "1" ) }
 sub get_language         { return &get_redis_conf( "language",        "auto" ) }
 sub get_excludednamespaces { return &get_redis_conf( "excludednamespaces", "source, date_added" ) }
+sub get_ignoredfiles {
+    # A watcher may import an archive immediately after another worker saves
+    # settings, so snapshot this rule directly instead of using the 30s cache.
+    my $redis = get_redis_config();
+    my $value = $redis->hget( "LRR_CONFIG", "ignoredfiles" );
+    $redis->quit();
+    return defined($value) ? redis_decode($value) : "";
+}
 
 # Fork: which Minion dedup signals to auto-enqueue for new / replaced archives.
 # Values: cover_only (default) | all | none

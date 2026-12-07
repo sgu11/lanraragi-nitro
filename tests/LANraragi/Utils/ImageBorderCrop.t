@@ -21,7 +21,7 @@ if ( !$loaded ) {
     exit;
 }
 
-is( LANraragi::Utils::ImageBorderCrop::CROP_ALGORITHM_VERSION(), 6, "crop cache version bumps after area-only crop policy change" );
+is( LANraragi::Utils::ImageBorderCrop::CROP_ALGORITHM_VERSION(), 7, "mixed-padding detection uses a new crop cache version" );
 
 sub make_image_blob ( $width, $height, $background, $rect = undef, $content = "black" ) {
     my $img = Image::Magick->new( size => "${width}x${height}" );
@@ -132,8 +132,48 @@ note("landscape joined spread pages are skipped");
     is( $cropped, undef, "landscape joined spread returns nocrop" );
 }
 
+for my $dark_strips (qw(columns rows)) {
+    my $img = Image::Magick->new( size => "160x240" );
+    $img->Read("xc:#0c0c0c");
+    $img->Draw(
+        primitive => "rectangle",
+        points    => $dark_strips eq "columns" ? "20,0 139,239" : "0,12 159,221",
+        fill      => "white",
+    );
+    $img->Draw( primitive => "rectangle", points => "20,12 139,221", fill => "#808080" );
+    $img->Draw( primitive => "rectangle", points => "20,100 139,108", fill => "black" );
+
+    my $blob = $img->ImageToBlob( magick => "png" );
+    is_deeply(
+        scalar LANraragi::Utils::ImageBorderCrop::detect_crop_bounds($blob),
+        { x => 18, y => 10, width => 124, height => 214 },
+        "ImageMagick finds both padding colors with dark $dark_strips",
+    );
+
+    SKIP: {
+        skip "libvips is not installed", 2 unless LANraragi::Utils::Vips::is_vips_loaded();
+        my $cropped = LANraragi::Utils::ImageBorderCrop::crop_blank_borders_vips( $blob, "png" );
+        ok( defined $cropped, "libvips crops mixed padding with dark $dark_strips" );
+        my $result = Image::Magick->new;
+        $result->BlobToImage($cropped // "");
+        my ( $w, $h ) = $result->Get( "width", "height" );
+        my @gutter = $result->GetPixel( x => 62, y => 94 ) if $w && $h;
+        is_deeply( [ $w, $h, $gutter[0] ], [ 124, 214, 0 ], "libvips removes both padding colors and retains the internal gutter" );
+    }
+
+    if ( $dark_strips eq "columns" ) {
+        $img->Draw( primitive => "rectangle", points => "20,7 20,9", fill => "#808080" );
+        my $marked_blob = $img->ImageToBlob( magick => "png" );
+        is_deeply(
+            scalar LANraragi::Utils::ImageBorderCrop::detect_crop_bounds($marked_blob),
+            { x => 18, y => 5, width => 124, height => 219 },
+            "the light scan retains a narrow mark next to a dark trim",
+        );
+    }
+}
+
 SKIP: {
-    skip "libvips is not installed", 7 unless LANraragi::Utils::Vips::is_vips_loaded();
+    skip "libvips is not installed", 6 unless LANraragi::Utils::Vips::is_vips_loaded();
 
     my $blob = make_image_blob( 100, 100, "#f8f8f8", [ 12, 10, 76, 82 ], "#222222" );
     my $cropped = LANraragi::Utils::ImageBorderCrop::crop_blank_borders_vips( $blob, "png" );

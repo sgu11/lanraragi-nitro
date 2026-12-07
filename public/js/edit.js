@@ -2,8 +2,8 @@
  * JS functions meant for use in the Edit page.
  * Mostly dealing with plugins.
  */
-import * as Server from "./mod/server.js";
-import * as LRR from "./mod/common.js";
+import * as Server from "lrr-server";
+import * as LRR from "lrr-common";
 import I18N from "i18n";
 
 const Edit = {};
@@ -26,9 +26,15 @@ Edit.initializeAll = function () {
     $(document).on("click.goback", "#goback", () => { window.location.href = new LRR.ApiURL("/"); });
     $(document).on("paste.tagger", ".tagger-new", Edit.handlePaste);
     $(document).on("keydown.run-plugin-enter", "#arg", Edit.runPluginByEnter);
+    $(document).on("keydown.save-metadata-shortcut", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+            e.preventDefault();
+            Edit.saveMetadata();
+        }
+    });
 
     const lastPlugin = window.localStorage.getItem("last-plugin-id");
-    if (lastPlugin && $(`#plugin option[value=${lastPlugin}]`).length) {
+    if (lastPlugin && $(`#plugin option[value="${CSS.escape(lastPlugin)}"]`).length) {
         $("#plugin").val(lastPlugin);
     }
 
@@ -78,7 +84,7 @@ Edit.initializeAll = function () {
                     completion: {
                         list: Edit.suggestions,
                     },
-                    link: (name) => new LRR.ApiURL(`/?q=${name}`),
+                    link: (name) => new LRR.ApiURL(`/?q=${encodeURIComponent(name)}`),
                 });
             }
         });
@@ -103,18 +109,23 @@ Edit.addArchiveToTank = function () {
 
     // Get the Archive metadata to feature the name, but don't actually save the Tank.
     // That's handled by the Save button.
-    Server.callAPI(`/api/archives/${arcId}`, "GET",
+    const safeArcId = encodeURIComponent(arcId);
+    const encodedArcId = LRR.encodeHTML(arcId);
+    Server.callAPI(`/api/archives/${safeArcId}`, "GET",
         null,
         I18N.TankoubonAddArchiveError,
         (data) => {
-            const li = $(`<li data-id="${arcId}">
+            const noThumbUrl = LRR.encodeHTML(new LRR.ApiURL("/img/noThumb.png").toString());
+            const thumbUrl = LRR.encodeHTML(new LRR.ApiURL(`/api/archives/${safeArcId}/thumbnail`).toString());
+            const editUrl = LRR.encodeHTML(new LRR.ApiURL(`/edit?id=${safeArcId}`).toString());
+            const li = $(`<li data-id="${encodedArcId}">
                 <i class="fas fa-grip-vertical drag-handle"></i>
-                <span class="arc-title" onmouseover="IndexTable.buildImageTooltip(this)">${LRR.encodeHTML(data.title)}</span>
+                <span class="arc-title">${LRR.encodeHTML(data.title)}</span>
                 <div class="caption" style="display: none;">
-                    <img style="height:300px" src='${new LRR.ApiURL("/api/archives/"+arcId+"/thumbnail")}'
-                        onerror="this.src='${new LRR.ApiURL("/img/noThumb.png")}'">
+                    <img style="height:300px" src="${thumbUrl}"
+                        onerror="this.onerror=null;this.src='${noThumbUrl}'">
                 </div>
-                <a class="edit-archive-link" title="${I18N.EditArchiveMetadata}" href="${new LRR.ApiURL(`/edit?id=${arcId}`)}" target="_blank" rel="noopener">
+                <a class="edit-archive-link" title="${I18N.EditArchiveMetadata}" href="${editUrl}" target="_blank" rel="noopener">
                     <i class="fas fa-pencil-alt"></i>
                 </a>
                 <a class="remove-archive" title="${I18N.TankoubonRemoveFromMenu}">
@@ -195,14 +206,14 @@ Edit.hideTags = function () {
     $("#tag-spinner").css("display", "block");
     $("#tagText").css("opacity", "0.5");
     $("#tagText").prop("disabled", true);
-    $("#plugin-table").hide();
+    $("#plugin_table").hide();
 };
 
 Edit.showTags = function () {
     $("#tag-spinner").css("display", "none");
     $("#tagText").prop("disabled", false);
     $("#tagText").css("opacity", "1");
-    $("#plugin-table").show();
+    $("#plugin_table").show();
 };
 
 Edit.focusTagInput = function () {
@@ -235,7 +246,9 @@ Edit.updateOneShotArg = function () {
     $("#arg_label").show();
     $("#arg").show();
 
-    const arg = `${$("#plugin").find(":selected").get(0).getAttribute("arg")} : `;
+    const selected = $("#plugin").find(":selected").get(0);
+    const rawArg = selected ? (selected.getAttribute("arg") || "") : "";
+    const arg = `${rawArg} : `;
 
     // hide input for plugins without a oneshot argument field
     if (arg === " : ") {

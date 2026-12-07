@@ -37,6 +37,11 @@ is_deeply($segments, [], 'an unobserved next page is not declared a portrait seg
         return [map { {id => $_->{id}, side => $self->{side}, evidence_indices => [],
             relative_gap => 0.8, vote_scores => {LEFT => 0, RIGHT => 0}, confidence_calibrated => 0} } @$groups];
     }
+    package AggregateClient;
+    use LANraragi::Utils::AdaptiveOffsetVote;
+    sub vote_groups ($self, $groups, $revision) {
+        return [map { +{id => $_->{id}, %{LANraragi::Utils::AdaptiveOffsetVote::aggregate($_->{observations})}} } @$groups];
+    }
 }
 my $client = bless {}, 'FixtureClient';
 for my $case (['LEFT', '4', 6], ['RIGHT', '2', 5], ['UNKNOWN', 'UNKNOWN', undef]) {
@@ -45,5 +50,63 @@ for my $case (['LEFT', '4', 6], ['RIGHT', '2', 5], ['UNKNOWN', 'UNKNOWN', undef]
     is($result->{first_spread_start}, $case->[1], "$case->[0] uses the legacy global wire value");
     is($result->{segments}[0]{firstPairStart}, $case->[2], "$case->[0] uses a zero-based local first-pair index");
     is($result->{segments}[0]{contentRevision}, 'b' x 64, 'local evidence retains content identity');
+}
+
+sub portrait_evidence ($native_side_cb, $margin_cb) {
+    return [map {
+        my $index = $_;
+        my $native = $native_side_cb->($index);
+        my $entry = {page_index => $index, source_width => 100, source_height => 200,
+            side => $native->[0], confidence => $native->[1], sha256 => 'a' x 64};
+        if (my $margin = $margin_cb ? $margin_cb->($index) : undef) {
+            $entry->{blank_margin} = $margin;
+        }
+        $entry;
+    } 0 .. 11];
+}
+
+my $aggregate = bless {}, 'AggregateClient';
+{
+    # Native edge evidence is balanced (all LEFT projects 4/4) while blank
+    # margins project unanimously LEFT, so the decided margin vote wins.
+    my $all_left = sub ($index) { ['LEFT', 0.8] };
+    my $project_left = sub ($index) {
+        return $index % 2 ? {left => 0.01, right => 0.10} : {left => 0.10, right => 0.01};
+    };
+    my $result = LANraragi::Utils::AdaptiveOffsetAdapter::vote_archive($aggregate, portrait_evidence($all_left, $project_left), 'c' x 64, 12);
+    is($result->{first_spread_start}, '4', 'decided margin vote takes precedence over ambiguous native evidence');
+    is($result->{voteSource}, 'margin', 'margin precedence is reported');
+    is($result->{algorithmVersion}, LANraragi::Utils::AdaptiveOffsetAdapter::MARGIN_ALGORITHM_VERSION, 'margin policy carries the shared margin identity');
+    is($result->{margin}{side}, 'LEFT', 'margin ballot is preserved alongside the native vote');
+}
+{
+    # Unusable margins (delta and total below thresholds) stay UNKNOWN and
+    # retain the native decision.
+    my $all_left = sub ($index) { ['LEFT', 0.8] };
+    my $unusable = sub ($index) { {left => 0.01, right => 0.015} };
+    my $result = LANraragi::Utils::AdaptiveOffsetAdapter::vote_archive($aggregate, portrait_evidence($all_left, $unusable), 'c' x 64, 12);
+    is($result->{first_spread_start}, 'UNKNOWN', 'unusable margins do not manufacture a decision');
+    is($result->{voteSource}, 'native', 'unusable margins retain the native vote');
+}
+{
+    # A wide page anywhere in the prefix retains the native policy even when
+    # margins look decisive, because margins alone do not establish the reset.
+    my $all_left = sub ($index) { ['LEFT', 0.8] };
+    my $project_left = sub ($index) {
+        return $index % 2 ? {left => 0.01, right => 0.10} : {left => 0.10, right => 0.01};
+    };
+    my $entries = portrait_evidence($all_left, $project_left);
+    $entries->[5]{source_width} = 400;
+    $entries->[5]{source_height} = 200;
+    my $result = LANraragi::Utils::AdaptiveOffsetAdapter::vote_archive($aggregate, $entries, 'c' x 64, 12);
+    is($result->{voteSource}, 'native', 'wide prefixes retain the native policy');
+    ok(!exists $result->{margin}, 'no margin ballot is cast for wide prefixes');
+    is($result->{algorithmVersion}, LANraragi::Utils::AdaptiveOffsetAdapter::MARGIN_ALGORITHM_VERSION, 'wide fallback keeps the margin policy identity');
+}
+{
+    # Missing margins are not a silent UNKNOWN vote either.
+    my $all_left = sub ($index) { ['LEFT', 0.8] };
+    my $result = LANraragi::Utils::AdaptiveOffsetAdapter::vote_archive($aggregate, portrait_evidence($all_left, undef), 'c' x 64, 12);
+    is($result->{voteSource}, 'native', 'missing margins retain the native vote');
 }
 done_testing;

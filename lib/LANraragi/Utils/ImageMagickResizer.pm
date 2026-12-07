@@ -55,6 +55,26 @@ sub resize_page($self, $content, $quality, $format) {
     }
 }
 
+sub resize_display ($self, $content, $quality, $size) {
+    my $result = eval {
+        require Image::Magick;
+        my $img = Image::Magick->new;
+        my $error = $img->BlobToImage($content);
+        die "$error\n" if $error;
+        my ($width, $height) = $img->Get('width', 'height');
+        return $content if $width <= $size && $width * $height <= 16_000_000;
+        my $ratio = $size / $width;
+        $ratio = 1 if $ratio > 1;
+        my $pixel_ratio = sqrt(16_000_000 / ($width * $height));
+        $ratio = $pixel_ratio if $pixel_ratio < $ratio;
+        $error = $img->Resize(width => int($width * $ratio) || 1, height => int($height * $ratio) || 1);
+        die "$error\n" if $error;
+        scalar $img->ImageToBlob(magick => 'jpg', quality => $quality);
+    };
+    $self->{logger}->debug("Display resize unavailable: $@") if $@;
+    return $result;
+}
+
 sub resize_thumbnail($self, $content, $quality, $use_hq, $format) {
 
     $self->{logger}->trace("ImageMagick resize_thumbnail");

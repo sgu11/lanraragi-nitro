@@ -270,6 +270,24 @@ msgstr "Synology eCryptFS Compatibility Mode"
 msgid "If enabled, LANraragi will cutoff archive filenames to 143 bytes, which is the max accepted by eCryptFS."
 msgstr "If enabled, LANraragi will cutoff archive filenames to 143 bytes, which is the max accepted by eCryptFS."
 
+msgid "Exclude files in Archives"
+msgstr "Exclude files in Archives"
+
+msgid "Regular expression matched against the path of each image inside an archive. Matching images are not shown as pages."
+msgstr "Regular expression matched against the path of each image inside an archive. Matching images are not shown as pages."
+
+msgid "Regular expression matched against the path of each image inside an Archive. Images that match will not be shown in the Reader."
+msgstr "Regular expression matched against the path of each image inside an Archive. Images that match will not be shown in the Reader."
+
+msgid "Leave empty to show all images."
+msgstr "Leave empty to show all images."
+
+msgid "Example, to ignore a thumbnail at the archive root:"
+msgstr "Example, to ignore a thumbnail at the archive root:"
+
+msgid "The rule is saved when an archive is added. Existing archives keep their page list, and validated uploads keep all pages."
+msgstr "The rule is saved when an archive is added. Existing archives keep their page list, and validated uploads keep all pages."
+
 msgid "Rescan Archive Directory"
 msgstr "Rescan Archive Directory"
 
@@ -704,6 +722,9 @@ msgstr "Read Archive"
 
 msgid "Return to Library"
 msgstr "Return to Library"
+
+msgid "Tankoubons contain all of their Archives' tags by default. You can add custom additional tags here."
+msgstr "Tankoubons contain all of their Archives' tags by default. You can add custom additional tags here."
 
 # ------End of Edit.html.tt2------
 
@@ -2009,6 +2030,12 @@ msgstr "Stamp name"
 msgid "Error setting up the Stamp"
 msgstr "Error setting up the Stamp"
 
+msgid "Open in New Tab"
+msgstr "Open in New Tab"
+
+msgid "Save image"
+msgstr "Save image"
+
 # ------End of i18n.html.tt2------
 
 # ------Start of Duplicates.html.tt2------
@@ -2330,3 +2357,27 @@ msgstr "Slide duration"
 
 msgid "Click duration; touch uses this value as spring response time, not a fixed completion time. Single and double pages only."
 msgstr "Click duration; touch uses this value as spring response time, not a fixed completion time. Single and double pages only."
+
+msgid "No archives match the current filters."
+msgstr "No archives match the current filters."
+
+msgid "No tag suggestions."
+msgstr "No tag suggestions."
+
+msgid "Tag suggestions: {0}"
+msgstr "Tag suggestions: {0}"
+
+msgid "Already in library"
+msgstr "Already in library"
+
+msgid "Open existing archive"
+msgstr "Open existing archive"
+
+msgid "Not scanned yet"
+msgstr "Not scanned yet"
+
+msgid "Scan incomplete"
+msgstr "Scan incomplete"
+
+msgid "Cover scan in progress"
+msgstr "Cover scan in progress"

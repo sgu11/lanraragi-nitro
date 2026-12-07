@@ -2,8 +2,8 @@
  * Category Operations
  */
 
-import * as LRR from "./mod/common.js";
-import * as Server from "./mod/server.js";
+import * as LRR from "lrr-common";
+import * as Server from "lrr-server";
 import I18N from "i18n";
 
 const Category = {};
@@ -11,6 +11,39 @@ const Category = {};
 Category.categories = [];
 Category.saveQueue = Promise.resolve();
 Category.saveRevision = 0;
+Category.listIndex = null;
+
+function ensureListIndex() {
+    if (Category.listIndex) return Category.listIndex;
+    const indexList = (ulId) => {
+        const ul = document.getElementById(ulId);
+        if (!ul) return [];
+        const items = Array.from(ul.children).filter((el) => el.tagName === "LI" && el.querySelector("input[type='checkbox']"));
+        return items.map((li) => {
+            const checkbox = li.querySelector("input[type='checkbox']");
+            const label = li.querySelector("label");
+            const text = (label ? label.textContent : li.textContent || "").trim().toLowerCase();
+            return { li, checkbox, id: checkbox ? checkbox.id : "", text };
+        });
+    };
+    Category.listIndex = {
+        tanks: indexList("tankoubonlist"),
+        archives: indexList("archivelist"),
+    };
+    return Category.listIndex;
+}
+
+Category.filterArchiveList = function () {
+    const query = (document.getElementById("category-archive-filter")?.value || "").trim().toLowerCase();
+    const { tanks, archives } = ensureListIndex();
+    const apply = (entries) => {
+        for (const entry of entries) {
+            entry.li.style.display = !query || entry.text.includes(query) ? "" : "none";
+        }
+    };
+    apply(tanks);
+    apply(archives);
+};
 
 export function initializeAll() {
 
@@ -28,6 +61,7 @@ export function initializeAll() {
     $(document).on("click.new-dynamic", "#new-dynamic", () => Category.addNewCategory(true));
     $(document).on("click.predicate-help", "#predicate-help", Category.predicateHelp);
     $(document).on("click.delete", "#delete", Category.deleteSelectedCategory);
+    $(document).on("input.category-archive-filter", "#category-archive-filter", Category.filterArchiveList);
     $(document).on("click.return", "#return", () => { window.location.href = new LRR.ApiURL("/"); });
 
 };
@@ -114,35 +148,26 @@ Category.updateCategoryDetails = function () {
         $("#dynamicplaceholder").hide();
         $("#predicatefield").hide();
 
-        // Sort tankoubon list alphabetically
-        const tanklist = $("#tankoubonlist");
-        tanklist.find("li").sort((a, b) => {
-            const upA = $(a).find("label").text().toUpperCase();
-            const upB = $(b).find("label").text().toUpperCase();
-            return upA < upB ? -1 : (upA > upB ? 1 : 0);
-        }).appendTo("#tankoubonlist");
-
-        // Sort archive list alphabetically
-        const arclist = $("#archivelist");
-        arclist.find("li").sort((a, b) => {
-            const upA = $(a).find("label").text().toUpperCase();
-            const upB = $(b).find("label").text().toUpperCase();
-            return upA < upB ? -1 : (upA > upB ? 1 : 0);
-        }).appendTo("#archivelist");
-
-        // Uncheck all
-        $("#staticcontent input:checkbox").prop("checked", false);
-
-        // Check items that are in the category (works for both archives and tankoubons)
-        category.archives.forEach((id) => {
-            const checkbox = document.getElementById(id);
-
-            if (checkbox != null) {
-                checkbox.checked = true;
-                // Prepend matching <li> element to the top of the list (ew)
-                checkbox.parentElement.parentElement.prepend(checkbox.parentElement);
+        // Order checked items first while keeping server-sorted alphabetical order
+        // within checked and unchecked groups in a single O(N) DocumentFragment pass.
+        const memberSet = new Set(Array.isArray(category.archives) ? category.archives : []);
+        const { tanks, archives } = ensureListIndex();
+        const reorder = (ulId, entries) => {
+            const ul = document.getElementById(ulId);
+            if (!ul || entries.length === 0) return;
+            const checkedFrag = document.createDocumentFragment();
+            const uncheckedFrag = document.createDocumentFragment();
+            for (const entry of entries) {
+                const isMember = memberSet.has(entry.id);
+                if (entry.checkbox) entry.checkbox.checked = isMember;
+                (isMember ? checkedFrag : uncheckedFrag).appendChild(entry.li);
             }
-        });
+            ul.appendChild(checkedFrag);
+            ul.appendChild(uncheckedFrag);
+        };
+        reorder("tankoubonlist", tanks);
+        reorder("archivelist", archives);
+        Category.filterArchiveList();
     } else {
         // Show predicate field if dynamic
         $("#predicatefield").show();
@@ -215,13 +240,26 @@ Category.updateBookmarkLink = function () {
 
 export function updateArchiveInCategory(id, checked) {
     const categoryID = document.getElementById("category").value;
+    const checkbox = document.getElementById(id);
     Category.indicateSaving();
     // PUT/DELETE api/categories/catID/archiveID
     Server.callAPI(`/api/categories/${categoryID}/${id}`, checked ? "PUT" : "DELETE", null, I18N.CategoryEditError,
         () => {
-            // Reload categories and select the archive list properly
+            // Update local membership in-place without re-sorting thousands of DOM rows
+            // or resetting the user's scroll position.
+            const category = Category.categories.find((x) => x.id === categoryID);
+            if (category) {
+                const list = Array.isArray(category.archives) ? category.archives : [];
+                if (checked) {
+                    if (!list.includes(id)) list.push(id);
+                } else {
+                    category.archives = list.filter((item) => item !== id);
+                }
+            }
             Category.indicateSaved();
-            Category.loadCategories(categoryID);
+        },
+        () => {
+            if (checkbox) checkbox.checked = !checked;
         },
     );
 };

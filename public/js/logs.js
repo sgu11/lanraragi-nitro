@@ -1,17 +1,18 @@
 /**
  * Logs Operations
  */
-import * as LRR from "./mod/common.js";
+import * as LRR from "lrr-common";
 import I18N from "i18n";
 
 const Logs = {};
 
-Logs.lastType = "";
+let selectedType = "general";
+let logRequest;
 
 Logs.initializeAll = function () {
     // bind events to DOM
     $(document).on("click.refresh", "#refresh", Logs.refreshLog);
-    $(document).on("click.loglines", "#loglines", Logs.refreshLog);
+    $(document).on("change.loglines", "#loglines", Logs.refreshLog);
     $(document).on("click.show-general", "#show-general", () => Logs.showLog("general"));
     $(document).on("click.show-shinobu", "#show-shinobu", () => Logs.showLog("shinobu"));
     $(document).on("click.show-plugins", "#show-plugins", () => Logs.showLog("plugins"));
@@ -22,21 +23,29 @@ Logs.initializeAll = function () {
     Logs.showLog("general");
 };
 
-Logs.showLog = function (type) {
+Logs.showLog = async function (type) {
+    selectedType = type;
+    logRequest?.abort();
+    const request = new AbortController();
+    logRequest = request;
     const params = new URLSearchParams({ lines: $("#loglines").val() });
-    fetch(new LRR.ApiURL(`/logs/${type}?${params}`))
-        .then((response) => response.text())
-        .then((data) => {
-            $("#log-container").html(LRR.encodeHTML(data));
-            $("#indicator").html(type);
-            $("#log-container").scrollTop($("#log-container").prop("scrollHeight"));
-            Logs.lastType = type;
-        })
-        .catch((error) => LRR.showErrorToast(I18N.ServerInfoError, error));
+    try {
+        const response = await fetch(new LRR.ApiURL(`/logs/${type}?${params}`), { signal: request.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.text();
+        if (request.signal.aborted) return;
+        $("#log-container").text(data);
+        $("#indicator").text(type);
+        $("#log-container").scrollTop($("#log-container").prop("scrollHeight"));
+    } catch (error) {
+        if (!request.signal.aborted) LRR.showErrorToast(I18N.ServerInfoError, error);
+    } finally {
+        if (logRequest === request) logRequest = undefined;
+    }
 };
 
 Logs.refreshLog = function () {
-    Logs.showLog(Logs.lastType);
+    Logs.showLog(selectedType);
 };
 
 jQuery(() => {

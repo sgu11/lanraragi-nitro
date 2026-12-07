@@ -1,8 +1,8 @@
 /**
  * Config Operations
  */
-import * as Server from "./mod/server.js";
-import * as LRR from "./mod/common.js";
+import * as Server from "lrr-server";
+import * as LRR from "lrr-common";
 import I18N from "i18n";
 
 const Config = {};
@@ -38,27 +38,31 @@ Config.initializeAll = function () {
     Config.enable_resize();
     Config.enable_timemodified();
     Config.shinobuStatus();
-    setInterval(Config.shinobuStatus, 5000);
+    setInterval(() => {
+        if (!document.hidden) Config.shinobuStatus();
+    }, 5000);
 };
 
 Config.rebootShinobu = function () {
     $("#restart-button").prop("disabled", true);
     Server.callAPI("/api/shinobu/restart", "POST", I18N.ShinobuRestarted, I18N.ShinobuRestartError,
         () => {
-            $("#restart-button").prop("disabled", false);
             Config.shinobuStatus();
         },
-    );
+    ).finally(() => {
+        $("#restart-button").prop("disabled", false);
+    });
 };
 
 Config.rescanContentFolder = function () {
     $("#rescan-button").prop("disabled", true);
     Server.callAPI("/api/shinobu/rescan", "POST", I18N.ContentRescanStarted, I18N.ContentRescanError,
         () => {
-            $("#rescan-button").prop("disabled", false);
             Config.shinobuStatus();
         },
-    );
+    ).finally(() => {
+        $("#rescan-button").prop("disabled", false);
+    });
 };
 
 // Update the status of the background worker.
@@ -85,9 +89,9 @@ Config.switchStyle = function (e) {
 
     for (i = 0, linkTag = document.getElementsByTagName("link"); i < linkTag.length; i++) {
         if ((linkTag[i].rel.indexOf("stylesheet") !== -1) && linkTag[i].title) {
-            if ((linkTag[i].rel.indexOf("alternate stylesheet") !== -1)) 
+            if ((linkTag[i].rel.indexOf("alternate stylesheet") !== -1))
                 linkTag[i].disabled = true;
-            else 
+            else
                 defaultStyle = linkTag[i];
 
             if (linkTag[i].title === cssTitle) {

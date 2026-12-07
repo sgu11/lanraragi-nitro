@@ -10,7 +10,7 @@ use List::Util qw(max min);
 # No application config, archive acquisition, DB, cache, or human labels.
 # Legacy callers stay unchanged until the worker adoption gate passes.
 
-sub detect_page_side ( $contents, $page_index ) {
+sub detect_page_side ( $contents, $page_index, $with_blank_margin = 0, $with_layout = 0 ) {
     my $decoded = _decode_page_luminance_with_vips($contents) // _decode_page_luminance_with_imagemagick($contents);
 
     if (!$decoded) {
@@ -22,6 +22,39 @@ sub detect_page_side ( $contents, $page_index ) {
         };
     }
 
+    my $result = _detect_decoded($decoded, $page_index);
+    # Opt-in evidence shares the decoded raster. Legacy callers and their
+    # numeric evidence remain unchanged.
+    $result->{blank_margin} = _blank_margin($decoded) if $with_blank_margin;
+    if ($with_layout) {
+        require LANraragi::Utils::AdaptiveOffsetLayout;
+        $result->{layout} = LANraragi::Utils::AdaptiveOffsetLayout::page_features($decoded);
+    }
+    return $result;
+}
+
+sub _blank_margin ($decoded) {
+    my ($width, $height, $pixel) = @{$decoded}{qw(width height pixel_at)};
+    my $step = max(1, int($height / 128));
+    my @edges;
+    for my $reverse (0, 1) {
+        my $blank = 0;
+        for my $column (0 .. $width - 1) {
+            my $x = $reverse ? $width - 1 - $column : $column;
+            my ($ink, $count) = (0, 0);
+            for (my $y = int($height * .10); $y < int($height * .90); $y += $step) {
+                $ink++ if $pixel->($x, $y) < .90;
+                $count++;
+            }
+            last if !$count || $ink / $count >= .015;
+            $blank++;
+        }
+        push @edges, $blank / $width;
+    }
+    return {left => $edges[0], right => $edges[1]};
+}
+
+sub _detect_decoded ($decoded, $page_index) {
     my ( $width, $height, $pixel_at ) = @{$decoded}{qw(width height pixel_at)};
     return {
         page_index => $page_index,

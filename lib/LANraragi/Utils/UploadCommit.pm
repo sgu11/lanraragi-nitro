@@ -9,7 +9,7 @@ use LANraragi::Utils::Path qw(rename_path unlink_path);
 
 # The old bytes remain recoverable until the new file AND metadata commit.
 # Callers hold the archive-write locks; write/rollback own only DB changes.
-sub publish ( $staged, $output, $old_path, $write, $rollback ) {
+sub publish ( $staged, $output, $old_path, $write, $rollback, $committed = undef ) {
     my ($backup_dir, $backup, $installed, $writing, $result);
     my $ok = eval {
         if (defined $old_path && -e $old_path) {
@@ -26,6 +26,12 @@ sub publish ( $staged, $output, $old_path, $write, $rollback ) {
     };
     if (!$ok) {
         my $error = $@;
+        # Redis may have applied the final atomic write before its connection
+        # broke. Keep published bytes if committed or the outcome is unreadable.
+        if ($writing && $committed) {
+            my $record = $committed->();
+            return $output if $record;
+        }
         # Preserve both copies if rollback itself fails. Never delete the backup
         # merely because the request is returning an error.
         my $restored = eval {

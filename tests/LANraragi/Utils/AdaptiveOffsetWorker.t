@@ -13,10 +13,13 @@ use LANraragi::Utils::AdaptiveOffsetClient;
     package TestWorker;
     use Mojo::Base 'LANraragi::Utils::AdaptiveOffsetWorker', -signatures;
     sub _native_identity ($self) { return 'fixture' }
-    sub _detect_pages ($self, $pages) {
+    sub _detect_pages ($self, $pages, $feature = '') {
         die "decode_failed\n" if $pages->[0]{index} == 11;
         sleep 5 if $pages->[0]{index} == 10;
-        return [map { {page_index => $_->{index}, sha256 => $_->{sha256}, side => 'LEFT', confidence => 0.8, reason => 'edge_complexity', source_width => 100, source_height => 200} } @$pages];
+        return [map { {page_index => $_->{index}, sha256 => $_->{sha256}, side => 'LEFT', confidence => 0.8, reason => 'edge_complexity', source_width => 100, source_height => 200,
+            ($feature eq 'margin' || $feature eq 'layout' ? (blank_margin => {left => 0.01, right => 0.08}) : ()),
+            ($feature eq 'layout' ? (layout => {edges => ['fixture', 'fixture']}) : ()),
+            ($feature eq 'folios' ? (folios => [{value => 114, x => .90, y => .96, height => .01}]) : ())} } @$pages];
     }
 }
 
@@ -84,5 +87,14 @@ $vote->{groups}[0]{observations}[1]{slot} = 1;
 is($client->vote_groups($vote->{groups}, $revision)->[0]{side}, 'LEFT', 'Perl client uses worker voting');
 eval { $client->detect_pages([{index => 11, bytes => 'raster'}], $revision) };
 like($@, qr/worker_unavailable/, 'decode error is not a normal UNKNOWN or fallback');
+my $margin_pages = $client->detect_pages([{index => 0, bytes => 'raster'}], $revision, 1);
+is($margin_pages->[0]{blank_margin}{right}, 0.08, 'Perl client validates blank margin evidence');
+$t->post_ok('/v1/pages-margin' => json => $input)->status_is(200)->json_is('/blank_margin_version', 1)
+  ->json_is('/pages/0/blank_margin/right', 0.08);
+$t->post_ok('/v1/pages-margin' => $media => $frame)->status_is(200)->json_is('/blank_margin_version', 1);
+$t->post_ok('/v1/pages-layout' => $media => $frame)->status_is(200)->json_is('/layout_version', 1)
+  ->json_is('/pages/0/layout/edges/0', 'fixture')->json_is('/pages/0/sha256', $hash);
+$t->post_ok('/v1/pages-folios' => $media => $frame)->status_is(200)->json_is('/folio_version', 1)
+  ->json_is('/pages/0/folios/0/value', 114)->json_is('/pages/0/sha256', $hash);
 ok(!exists $INC{'LANraragi/Model/Config.pm'}, 'worker/client never load application config or Redis');
 done_testing;

@@ -1,8 +1,8 @@
 /**
  * Duplicate Operations
  */
-import * as LRR from "./mod/common.js";
-import * as Server from "./mod/server.js";
+import * as LRR from "lrr-common";
+import * as Server from "lrr-server";
 import I18N from "i18n";
 
 const Duplicates = {};

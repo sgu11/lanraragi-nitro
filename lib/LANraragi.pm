@@ -35,6 +35,26 @@ use LANraragi::Model::Metrics;
 
 use constant IS_UNIX => ( $Config{osname} ne 'MSWin32' );
 
+sub _is_archive_db_lrr_key {
+    my $key = shift // "";
+    return 1 if $key =~ /^LRR_(?:ALL_ARCHIVES|CATEGORIES|TANKS)(?::initialized)?$/;
+    return 1 if $key eq 'LRR_DELETING';
+    return 1 if $key =~ /^LRR_(?:UPLOAD_OPERATION|ADAPTIVE_OFFSET|TANK_THUMBJOB|INGEST_PENDING):/;
+    return 0;
+}
+
+sub _generate_session_secret {
+    if ( open my $fh, '<:raw', '/dev/urandom' ) {
+        my $bytes = '';
+        my $n     = read( $fh, $bytes, 32 );
+        close $fh;
+        return unpack( 'H*', $bytes ) if defined $n && $n == 32;
+    }
+
+    my $seed = join( ":", $$, time, gettimeofday(), map { rand() } 1 .. 16 );
+    return sha1_hex($seed) . sha1_hex( reverse $seed );
+}
+
 sub is_baseurl_cookie_exempt {
     my $path = shift // "";
 
@@ -132,9 +152,10 @@ sub startup {
         $secret = Mojo::File->new($secretfile_path)->slurp;
     } else {
 
-        # Generate a random string as the secret and store it in a file
-        $secret .= sprintf( "%x", rand 16 ) for 1 .. 8;
+        # Generate a 256-bit random string as the secret and store it in a private file
+        $secret = _generate_session_secret();
         Mojo::File->new($secretfile_path)->spew($secret);
+        chmod 0600, $secretfile_path if IS_UNIX;
     }
 
     # Use the hostname alongside the random secret
@@ -201,9 +222,8 @@ sub startup {
     LANraragi::Utils::I18NInitializer::initialize($self);
 
     # Check old settings and migrate them if needed.
-    # Ignore maintained archive-DB index sets (LRR_ALL_ARCHIVES/LRR_CATEGORIES/LRR_TANKS)
-    # so a clean install doesn't trip the migration path every restart.
-    my @legacy_keys = grep { !/^LRR_(ALL_ARCHIVES|CATEGORIES|TANKS)(?::initialized)?$/ } $self->LRR_CONF->get_redis->keys('LRR_*');
+    # Ignore archive-DB index sets and operational keys — those belong in DB 0.
+    my @legacy_keys = grep { !_is_archive_db_lrr_key($_) } $self->LRR_CONF->get_redis->keys('LRR_*');
     if ( @legacy_keys ) {
         say "Migrating old settings to new format...";
         migrate_old_settings($self);
@@ -346,36 +366,37 @@ sub startup {
         }
     );
 
-    # Response compression middleware: gzip HTML/JSON/text responses when the
-    # client advertises Accept-Encoding: gzip. Skips images, streaming responses,
-    # and already-compressed content. Compress::Zlib is already a dependency
-    # (used by the log rotator).
+    # Baseline security headers and response compression middleware:
+    # gzip compressible text/JSON/JS/XML/SVG responses when the client advertises
+    # Accept-Encoding: gzip. Allowlisting avoids slurping PDFs, EPUBs, archives,
+    # images, or media into worker RAM. Compress::Zlib is already a dependency.
     $self->hook(
         after_dispatch => sub {
-            my $c = shift;
+            my $c       = shift;
+            my $headers = $c->res->headers;
 
-            return unless $c->res->body;
-            return if $c->res->headers->content_encoding;
+            $headers->header( 'X-Content-Type-Options' => 'nosniff' )      unless defined $headers->header('X-Content-Type-Options');
+            $headers->header( 'Referrer-Policy'        => 'same-origin' )  unless defined $headers->header('Referrer-Policy');
+            $headers->header( 'X-Frame-Options'        => 'SAMEORIGIN' )   unless defined $headers->header('X-Frame-Options');
+
+            return if $headers->content_encoding;
 
             my $ae = $c->req->headers->accept_encoding // '';
-            return unless $ae =~ /gzip/;
+            return unless $ae =~ /gzip/i;
 
-            my $content_type = $c->res->headers->content_type // '';
-            return if $content_type =~ m{^image/};
-            return if $content_type =~ m{^video/};
-            return if $content_type =~ m{^audio/};
-            return if $content_type =~ m{^application/(?:octet-stream|zip|x-rar|x-7z|x-tar)};
+            my $content_type = $headers->content_type // '';
+            return unless $content_type =~ m{^(?:text/|application/(?:json|javascript|xml|atom\+xml|xhtml\+xml)|image/svg\+xml)}i;
 
             my $body = $c->res->body;
-            return if length($body) < 500;
+            return unless defined $body && length($body) >= 500;
 
             my $compressed = memGzip($body);
             return unless defined $compressed;
 
             $c->res->body($compressed);
-            $c->res->headers->content_encoding('gzip');
-            $c->res->headers->content_length(length($compressed));
-            $c->res->headers->append('Vary', 'Accept-Encoding');
+            $headers->content_encoding('gzip');
+            $headers->content_length(length($compressed));
+            $headers->append('Vary', 'Accept-Encoding');
         }
     );
 
@@ -468,18 +489,18 @@ sub add_sigint_handler {
         shutdown_from_pid( get_temp . "/shinobu.pid" );
         shutdown_from_pid( get_temp . "/minion.pid" );
 
-        \&$old_int;    # Calling the old handler to cleanly exit the server
+        $old_int->(@_) if ref($old_int) eq 'CODE';    # Calling the old handler to cleanly exit the server
     }
 }
 
 sub migrate_old_settings {
     my $self = shift;
 
-    # Grab all LRR_* keys from LRR_CONF->get_redis and move them to the config DB.
-    # Exclude maintained archive-DB index sets — those belong in DB 0.
+    # Grab all legacy LRR_* keys from LRR_CONF->get_redis and move them to the config DB.
+    # Exclude archive-DB index sets and operational keys — those belong in DB 0.
     my $redis     = $self->LRR_CONF->get_redis;
     my $config_db = $self->LRR_CONF->get_configdb;
-    my @keys      = grep { !/^LRR_(ALL_ARCHIVES|CATEGORIES|TANKS)$/ } $redis->keys('LRR_*');
+    my @keys      = grep { !_is_archive_db_lrr_key($_) } $redis->keys('LRR_*');
 
     foreach my $key (@keys) {
         say "Migrating $key to database $config_db";

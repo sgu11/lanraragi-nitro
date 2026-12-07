@@ -37,9 +37,13 @@ sub startup ($self) {
     $self->routes->get('/health')->to(cb => sub ($c) {
         $c->render(json => {status => 'ready', schema_version => 1,
             algorithm_version => LANraragi::Utils::AdaptiveOffsetVote::ALGORITHM_VERSION,
-            source_revision => $ENV{WORKER_SOURCE_REVISION} // 'development', libvips_version => $native_version});
+            source_revision => $ENV{WORKER_SOURCE_REVISION} // 'development', libvips_version => $native_version,
+            layout_version => 1, folio_version => 1});
     });
     $self->routes->post('/v1/pages')->to(cb => sub ($c) { $self->_request($c, 'pages') });
+    $self->routes->post('/v1/pages-margin')->to(cb => sub ($c) { $self->_request($c, 'pages', 'margin') });
+    $self->routes->post('/v1/pages-layout')->to(cb => sub ($c) { $self->_request($c, 'pages', 'layout') });
+    $self->routes->post('/v1/pages-folios')->to(cb => sub ($c) { $self->_request($c, 'pages', 'folios') });
     $self->routes->post('/v1/vote')->to(cb => sub ($c) { $self->_request($c, 'vote') });
 }
 
@@ -117,7 +121,7 @@ sub _binary_input ($raw) {
     return ($input, sha256_hex($metadata));
 }
 
-sub _request ($self, $c, $kind) {
+sub _request ($self, $c, $kind, $feature = '') {
     my $type = $c->req->headers->content_type // '';
     my $binary = $kind eq 'pages' && $type eq 'application/vnd.adaptive-offset.pages-v1';
     return $c->render(status => 415, json => {error => 'json_required'})
@@ -138,7 +142,7 @@ sub _request ($self, $c, $kind) {
     };
     return $c->render(status => 400, json => {error => 'invalid_request'}) unless $ok;
     $ok = eval {
-        $result = $kind eq 'pages' ? $self->_bounded_pages($input->{pages})
+        $result = $kind eq 'pages' ? $self->_bounded_pages($input->{pages}, $feature)
           : [map { {id => $_->{id}, %{LANraragi::Utils::AdaptiveOffsetVote::aggregate($_->{observations})}} } @{$input->{groups}}];
         1;
     };
@@ -153,10 +157,13 @@ sub _request ($self, $c, $kind) {
     return $c->render(json => {schema_version => 1,
         algorithm_version => LANraragi::Utils::AdaptiveOffsetVote::ALGORITHM_VERSION,
         content_revision => $input->{content_revision}, request_sha256 => $request_hash,
+        ($feature eq 'margin' || $feature eq 'layout' ? (blank_margin_version => 1) : ()),
+        ($feature eq 'layout' ? (layout_version => 1) : ()),
+        ($feature eq 'folios' ? (folio_version => 1) : ()),
         ($kind eq 'pages' ? 'pages' : 'groups') => $result});
 }
 
-sub _bounded_pages ($self, $pages) {
+sub _bounded_pages ($self, $pages, $feature = '') {
     pipe(my $reader, my $writer) or die "worker_pipe\n";
     my $pid = fork();
     die "worker_fork\n" unless defined $pid;
@@ -164,7 +171,7 @@ sub _bounded_pages ($self, $pages) {
         close $reader;
         # Never copy native decoder diagnostics or submitted content into logs.
         open STDERR, '>', '/dev/null';
-        my $result = eval { {pages => $self->_detect_pages($pages)} };
+        my $result = eval { {pages => $self->_detect_pages($pages, $feature)} };
         $result //= {error => "$@" =~ /(?:image_hash_mismatch|unsupported_image|image_dimensions|decode_failed)/ ? 'decode_failed' : 'worker_failed'};
         print {$writer} encode_json($result);
         close $writer;
@@ -197,9 +204,14 @@ sub _bounded_pages ($self, $pages) {
     return $decoded->{pages};
 }
 
-sub _detect_pages ($self, $pages) {
+sub _detect_pages ($self, $pages, $feature = '') {
     require LANraragi::Utils::Vips;
     LANraragi::Utils::Vips::init('adaptive-offset-worker');
+    my $ocr;
+    if ($feature eq 'folios') {
+        require LANraragi::Utils::AdaptiveOffsetFolios;
+        $ocr = LANraragi::Utils::AdaptiveOffsetFolios->new;
+    }
     my @result;
     for my $page (@$pages) {
         my $bytes = $page->{bytes} // decode_base64($page->{content});
@@ -210,9 +222,19 @@ sub _detect_pages ($self, $pages) {
         my $header = LANraragi::Utils::Vips::vips_image_new_from_buffer($bytes, length($bytes), '', undef);
         die "decode_failed\n" unless $header;
         my ($width, $height) = (LANraragi::Utils::Vips::width($header), LANraragi::Utils::Vips::height($header));
+        if ($width <= 0 || $height <= 0 || $width * $height > MAX_PIXELS) {
+            LANraragi::Utils::Vips::unref_image($header);
+            die "image_dimensions\n";
+        }
+        if ($ocr) {
+            my $numbers = $ocr->read_page($header, $width, $height);
+            LANraragi::Utils::Vips::unref_image($header);
+            push @result, {page_index => $page->{index}, sha256 => $page->{sha256}, folios => $numbers};
+            next;
+        }
         LANraragi::Utils::Vips::unref_image($header);
-        die "image_dimensions\n" unless $width > 0 && $height > 0 && $width * $height <= MAX_PIXELS;
-        my $evidence = LANraragi::Utils::PageSideDetector::detect_page_side($bytes, $page->{index});
+        my $evidence = LANraragi::Utils::PageSideDetector::detect_page_side(
+            $bytes, $page->{index}, $feature eq 'margin' || $feature eq 'layout', $feature eq 'layout');
         die "decode_failed\n" if $evidence->{reason} =~ /\A(?:decode_failed|invalid_dimensions)\z/;
         push @result, {%$evidence, sha256 => $page->{sha256}, source_width => $width, source_height => $height};
     }

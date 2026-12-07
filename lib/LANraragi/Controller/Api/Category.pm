@@ -55,14 +55,8 @@ sub create_category {
 
 sub update_category {
 
-    my $self     = shift->openapi->valid_input or return;
-    my $catid    = $self->stash('id');
-    my %category = LANraragi::Model::Category::get_category($catid);
-
-    unless (%category) {
-        render_api_response( $self, "update_category", "The given category does not exist." );
-        return;
-    }
+    my $self  = shift->openapi->valid_input or return;
+    my $catid = $self->stash('id');
 
     return unless exec_with_lock(
         $self,
@@ -70,6 +64,12 @@ sub update_category {
         "update_category",
         $catid,
         sub {
+            my %category = LANraragi::Model::Category::get_category($catid);
+            unless (%category) {
+                render_api_response( $self, "update_category", "The given category does not exist." );
+                return;
+            }
+
             my $name   = $self->req->param('name')   || $category{name};
             my $search = $self->req->param('search') // $category{search};
             my $pinned_param = $self->req->param('pinned');

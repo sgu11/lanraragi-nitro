@@ -90,6 +90,7 @@ package FakeImageMinion {
 }
 
 package FakeImageLogger {
+    sub warn { die $_[1] }
     sub new { return bless {}, shift }
     sub debug { return 1 }
 }
@@ -136,6 +137,7 @@ package FakeImageController {
 
     sub req { return shift->{req} }
     sub minion { return shift->{minion} }
+    sub res { Mojo::Message::Response->new }
 
     sub render {
         my ( $self, %args ) = @_;
@@ -158,6 +160,7 @@ sub install_config_mocks {
     *LANraragi::Model::Config::get_redis_config = sub { return $lock_redis };
     *LANraragi::Model::Config::get_redis = sub { return $archive_redis };
     *LANraragi::Model::Config::enable_resize = sub { return 0 };
+    *LANraragi::Model::Archive::_resolve_archive_path = sub { return "/tmp/synthetic.cbz" };
 }
 
 install_config_mocks();
@@ -304,7 +307,7 @@ note("archive thumbnails are served as inline cacheable image responses");
       ->status_is(200)
       ->header_like( "Content-Type", qr{^image/jpeg}, "archive thumbnail content type is image/jpeg" )
       ->header_like( "Content-Disposition", qr{\binline\b}, "archive thumbnail is displayed inline" )
-      ->header_like( "Cache-Control", qr{public, max-age=2592000, immutable}, "archive thumbnail has long cache headers" )
+      ->header_like( "Cache-Control", qr{private, no-cache}, "archive thumbnail has revalidation cache headers" )
       ->header_like( "Vary", qr{\bAccept\b}, "archive thumbnail varies on Accept" );
 }
 
@@ -316,7 +319,7 @@ note("archive thumbnail placeholder is served inline with cache headers");
       ->status_is(200)
       ->header_like( "Content-Type", qr{^image/png}, "archive placeholder content type is image/png" )
       ->header_like( "Content-Disposition", qr{\binline\b}, "archive placeholder is displayed inline" )
-      ->header_like( "Cache-Control", qr{public, max-age=86400}, "archive placeholder has cache headers" );
+      ->header_like( "Cache-Control", qr{no-store}, "archive placeholder has cache headers" );
 }
 
 note("tankoubon thumbnails are served as inline cacheable image responses");
@@ -333,7 +336,7 @@ note("tankoubon thumbnails are served as inline cacheable image responses");
       ->status_is(200)
       ->header_like( "Content-Type", qr{^image/jpeg}, "tank thumbnail content type is image/jpeg" )
       ->header_like( "Content-Disposition", qr{\binline\b}, "tank thumbnail is displayed inline" )
-      ->header_like( "Cache-Control", qr{public, max-age=2592000, immutable}, "tank thumbnail has long cache headers" )
+      ->header_like( "Cache-Control", qr{private, no-cache}, "tank thumbnail has revalidation cache headers" )
       ->header_like( "Vary", qr{\bAccept\b}, "tank thumbnail varies on Accept" );
 }
 
@@ -345,7 +348,7 @@ note("tankoubon thumbnail placeholder is served inline with cache headers");
       ->status_is(200)
       ->header_like( "Content-Type", qr{^image/png}, "tank placeholder content type is image/png" )
       ->header_like( "Content-Disposition", qr{\binline\b}, "tank placeholder is displayed inline" )
-      ->header_like( "Cache-Control", qr{public, max-age=86400}, "tank placeholder has cache headers" );
+      ->header_like( "Cache-Control", qr{no-store}, "tank placeholder has cache headers" );
 }
 
 note("CBW pages use the raster bytes' authoritative MIME instead of the synthetic filename suffix");
@@ -357,6 +360,7 @@ note("CBW pages use the raster bytes' authoritative MIME instead of the syntheti
     local *LANraragi::Model::Archive::_resolve_archive_path = sub { return "/tmp/example.cbw" };
     local *LANraragi::Model::Archive::is_cbw = sub { return 1 };
     local *LANraragi::Model::Archive::cbw_content_digest = sub { return "d" x 64 };
+    local *LANraragi::Model::Archive::fetch = sub { undef };
     local *LANraragi::Model::Archive::get_page_data = sub {
         my ( undef, undef, $metrics ) = @_;
         $metrics->{cache_status} = "miss" if defined $metrics;
@@ -380,6 +384,7 @@ note("ordinary archive pages use an image MIME derived from the page extension")
     no warnings 'redefine';
     local *LANraragi::Model::Archive::_resolve_archive_path = sub { return "/tmp/example.cbz" };
     local *LANraragi::Model::Archive::is_cbw = sub { return 0 };
+    local *LANraragi::Model::Archive::fetch = sub { undef };
     local *LANraragi::Model::Archive::get_page_data = sub {
         my ( undef, undef, $metrics ) = @_;
         $metrics->{cache_status} = "miss" if defined $metrics;
@@ -395,13 +400,15 @@ note("ordinary archive pages use an image MIME derived from the page extension")
       ->header_like( "Content-Disposition", qr{\binline\b}, "ordinary WebP page remains inline" );
 }
 
-note("archive page crop=border serves and reuses a cropped page variant");
+note("archive page crop=border serves and reuses a mixed-padding crop variant");
 {
     my $id = "1234567890abcdef1234567890abcdef12345678";
     my $page_path = "page-001.png";
-    my $source = make_page_blob( 100, 100, "#f8f8f8", [ 12, 10, 76, 82 ], "#222222" );
-    $source .= "x" x 20_000;
-    my $cropped = make_page_blob( 80, 86, "#222222", [ 0, 0, 80, 86 ], "#222222" );
+    my $image = Image::Magick->new( size => "160x240" );
+    $image->Read("xc:black");
+    $image->Draw( primitive => "rectangle", points => "20,0 139,239", fill => "white" );
+    $image->Draw( primitive => "rectangle", points => "20,12 139,221", fill => "#808080" );
+    my $source = $image->ImageToBlob( magick => "png" );
     my %cache;
     my $extracts = 0;
 
@@ -411,9 +418,6 @@ note("archive page crop=border serves and reuses a cropped page variant");
         $extracts++;
         $metrics->{cache_status} = "miss" if defined $metrics;
         return $source;
-    };
-    local *LANraragi::Utils::ImageTransform::crop_blank_borders = sub {
-        return $cropped;
     };
     local *LANraragi::Model::Archive::fetch = sub {
         my ($key) = @_;
@@ -431,14 +435,14 @@ note("archive page crop=border serves and reuses a cropped page variant");
     $t->get_ok("/archives/$id/page?path=$page_path&crop=border")
       ->status_is(200)
       ->header_like( "Content-Disposition", qr{\binline\b}, "cropped page is displayed inline" )
-      ->header_like( "Cache-Control", qr{private, max-age=3600, immutable}, "cropped page has reader cache headers" );
+      ->header_like( "Cache-Control", qr{private, no-cache}, "cropped page has reader revalidation headers" );
 
     my ( $w, $h ) = image_dimensions( $t->tx->res->body );
-    is( $w, 80, "cropped page width includes safety padding" );
-    is( $h, 86, "cropped page height includes safety padding" );
+    is( $w, 124, "cropped page removes dark columns with safety padding" );
+    is( $h, 214, "cropped page removes light rows with safety padding" );
     is( $extracts, 1, "first cropped page request extracts the original page once" );
 
-    my $cache_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png";
+    my $cache_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png/animation-v2";
     ok( exists $cache{$cache_key}, "cropped page variant is cached separately" );
 
     $t->get_ok("/archives/$id/page?path=$page_path&crop=border")->status_is(200);
@@ -482,7 +486,7 @@ note("archive page crop=border rejects zero area savings even when encoded bytes
     is( $t->tx->res->body, $source, "zero-area-savings crop falls back to the original page bytes" );
     is( $crop_calls, 1, "first request attempts crop detection once" );
 
-    my $crop_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png";
+    my $crop_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png/animation-v2";
     my $nocrop_key = "crop_page_nocrop/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path";
     ok( !exists $cache{$crop_key}, "zero-area-savings crop is not cached as a crop variant" );
     ok( exists $cache{$nocrop_key}, "zero-area-savings crop writes a nocrop marker" );
@@ -530,7 +534,7 @@ note("archive page crop=border rejects tiny area savings even when encoded bytes
     is( $t->tx->res->body, $source, "crop below minimum area savings falls back to original page bytes" );
     is( $crop_calls, 1, "first request attempts crop detection once" );
 
-    my $crop_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png";
+    my $crop_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png/animation-v2";
     my $nocrop_key = "crop_page_nocrop/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path";
     ok( !exists $cache{$crop_key}, "tiny-area crop result is not cached as a crop variant" );
     ok( exists $cache{$nocrop_key}, "tiny-area crop result writes a nocrop marker" );
@@ -578,7 +582,7 @@ note("archive page crop=border keeps meaningful crops even when encoded bytes gr
     is( $w, 80, "meaningful byte-larger crop preserves cropped width" );
     is( $h, 80, "meaningful byte-larger crop preserves cropped height" );
 
-    my $crop_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png";
+    my $crop_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png/animation-v2";
     my $nocrop_key = "crop_page_nocrop/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path";
     ok( exists $cache{$crop_key}, "meaningful byte-larger crop is cached as a crop variant" );
     ok( !exists $cache{$nocrop_key}, "meaningful byte-larger crop does not write a nocrop marker" );
@@ -654,7 +658,7 @@ SKIP: {
     is( $t->tx->res->body, $cropped, "Vips dimensions allow cropped page response without Image::Magick" );
     is( $crop_calls, 1, "crop detection is attempted once" );
 
-    my $crop_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png";
+    my $crop_key = "crop_page/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path/png/animation-v2";
     my $nocrop_key = "crop_page_nocrop/v" . CROP_ALGORITHM_VERSION . "/$id/$page_path";
     ok( exists $cache{$crop_key}, "Vips-dimensioned crop is cached as a crop variant" );
     ok( !exists $cache{$nocrop_key}, "Vips-dimensioned crop does not write a nocrop marker" );

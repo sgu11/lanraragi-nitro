@@ -25,12 +25,15 @@ sub print_lines_from_file {
 
     my ( $mojo, $file ) = @_;
 
-    # Number of lines to read
+    # Number of lines to read (clamped to prevent unbounded memory reads)
     my $lines  = 100;
     my $logdir = get_logdir();
+    my $param  = $mojo->req->param('lines');
 
-    if ( $mojo->req->param('lines') ) {
-        $lines = $mojo->req->param('lines');
+    if ( defined $param && $param =~ /\A(\d+)\z/ ) {
+        $lines = $1 + 0;
+        $lines = 1     if $lines < 1;
+        $lines = 10000 if $lines > 10000;
     }
 
     $mojo->render( text => get_lines_from_file( $lines, $logdir . "/$file.log" ) );

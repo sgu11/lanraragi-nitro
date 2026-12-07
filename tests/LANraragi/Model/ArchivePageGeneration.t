@@ -13,6 +13,11 @@ use LANraragi::Utils::PageCache qw(fetch clear_by_id get_generation);
 
 plan skip_all => 'native fork required' if $Config{d_pseudofork};
 my $dir = tempdir(CLEANUP => 1);
+# These existing synthetic fixtures deliberately mock native computation.
+# Fresh-interpreter behavior is exercised by image-pipeline-smoke.mjs.
+my $pipeline = \&LANraragi::Utils::ImagePipeline::run_p;
+no warnings 'redefine';
+local *LANraragi::Utils::ImagePipeline::run_p = sub { $pipeline->(@_[0 .. 2]) };
 my $id = 'a' x 40;
 my $source = path("$dir/source");
 $source->spurt('old');
@@ -77,8 +82,8 @@ is($old_response->code, 503, 'superseded transform is retryable rather than serv
 is($fresh_response->code, 200, 'new generation request succeeds independently');
 is($fresh_response->body, 'new resized', 'replacement receives newly extracted bytes');
 is(fetch("page/$id/001.jpg"), 'new', 'late old extraction cannot reappear in the original cache');
-is(fetch("resize_page/$id/001.jpg/100/80"), 'new resized', 'late old transform cannot overwrite replacement cache');
-is(fetch("resize_page/$id/001.jpg/100/80", $previous), undef, 'older request cannot read the replacement cache');
+is(fetch("resize_page/$id/001.jpg/100/80/animation-v2"), 'new resized', 'late old transform cannot overwrite replacement cache');
+is(fetch("resize_page/$id/001.jpg/100/80/animation-v2", $previous), undef, 'older request cannot read the replacement cache');
 $t->get_ok('/page')->status_is(200)->content_is('new resized');
 is_deeply([split /\n/, $calls->slurp], ['old', 'new'], 'subsequent cache hit does not launch another transform');
 
@@ -86,6 +91,7 @@ $resize = 0;
 clear_by_id($id);
 $invalidate_during_extraction = 1;
 $t->get_ok('/page')->status_is(503);
+$invalidate_during_extraction = 0; # The asynchronous child has its own memory.
 is(fetch("page/$id/001.jpg"), undef, 'superseded original extraction cannot publish without a transform');
 $t->get_ok('/page')->status_is(200)->content_is('new');
 done_testing();

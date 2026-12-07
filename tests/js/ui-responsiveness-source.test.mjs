@@ -59,9 +59,10 @@ test("library thumbnail view batches card insertion and exposes current search",
     const table = await source("public/js/mod/index_datatables.js");
 
     assert.match(table, /export function getCurrentSearch\(\)/);
-    assert.match(table, /let pendingThumbnailCards = \[\]/);
-    assert.match(table, /pendingThumbnailCards\.push\(LRR\.buildThumbnailDiv\(data\)\)/);
-    assert.match(table, /\$\(("#thumbs_container"|'#thumbs_container')\)\.html\(pendingThumbnailCards\.join\(""\)\)/);
+    assert.doesNotMatch(table, /preDrawCallback:/);
+    assert.match(table, /drawCallback\(\)[\s\S]*?renderLibraryView\(\)/);
+    assert.match(table, /\.map\(\(archive\) => LRR\.buildThumbnailDiv\(archive\)\)/);
+    assert.match(table, /\$\("#thumbs_container"\)\.html\(cards\.join\(""\)\)/);
     assert.match(table, /export function reloadAfterArchiveMutation\(\)/);
     assert.match(table, /dataTable\.ajax\.reload\([\s\S]*false[\s\S]*\)/);
 });
@@ -106,7 +107,7 @@ test("index cold load applies URL state with one search and one category fetch",
 test("reader infinite scroll creates a lazy window instead of waiting for every image", async () => {
     const reader = await source("public/js/mod/reader_common.js");
 
-    assert.match(reader, /const INFINITE_SCROLL_WINDOW_RADIUS/);
+    assert.match(reader, /const INFINITE_SCROLL_WINDOW_BEHIND/);
     assert.match(reader, /function materializeInfiniteScrollImage/);
     assert.match(reader, /data-src/);
     assert.match(reader, /rootMargin: "1200px"/);

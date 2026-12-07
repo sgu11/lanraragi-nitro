@@ -14,6 +14,11 @@ use LANraragi::Model::Archive;
 
 plan skip_all => 'native fork required' if $Config{d_pseudofork};
 my $dir = tempdir(CLEANUP => 1);
+# These existing synthetic fixtures deliberately mock native computation.
+# Fresh-interpreter behavior is exercised by image-pipeline-smoke.mjs.
+my $pipeline = \&LANraragi::Utils::ImagePipeline::run_p;
+no warnings 'redefine';
+local *LANraragi::Utils::ImagePipeline::run_p = sub { $pipeline->(@_[0 .. 2]) };
 my $resize = 0;
 my $crop_log = "$dir/crops";
 my $ticks = 0;

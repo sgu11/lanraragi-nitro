@@ -42,7 +42,7 @@ use LANraragi::Model::Server   qw(set_restart_pending);
 use constant MAX_PLUGIN_FILE_SIZE => 1 * 1024 * 1024;       # 1 MB
 
 # Sub used by Auto-Plugin.
-sub exec_enabled_plugins_on_file ($id) {
+sub exec_enabled_plugins_on_file ($id, $is_current = undef) {
 
     my $logger = get_logger( "Auto-Plugin", "lanraragi" );
 
@@ -76,7 +76,10 @@ sub exec_enabled_plugins_on_file ($id) {
 
         my %pluginfo = $plugin->plugin_info();
 
-        %plugin_result = exec_metadata_plugin( $plugin, $id, %args );
+        last if $is_current && !$is_current->();
+        %plugin_result = $is_current
+            ? _exec_metadata_plugin($plugin, $id, 0, %args)
+            : exec_metadata_plugin($plugin, $id, %args);
 
         if ( exists $plugin_result{error} ) {
             $failures++;
@@ -86,6 +89,7 @@ sub exec_enabled_plugins_on_file ($id) {
 
         # update metadata on lock
         my ($acquired, undef) = exec_with_lock_pure([ "archive-write:$id" ], sub {
+            return if $is_current && !$is_current->();
             $successes++;
 
             #If the plugin exec returned metadata, add it
@@ -123,12 +127,16 @@ sub exec_enabled_plugins_on_file ($id) {
 # Might be worth consolidating this later.
 sub exec_login_plugin ($plugname) {
 
-    my $ua     = Mojo::UserAgent->new;
+    my $ua     = Mojo::UserAgent->new->request_timeout(60);
     my $logger = get_logger( "Plugin System", "lanraragi" );
 
     if ($plugname) {
         $logger->debug("Calling matching login plugin $plugname.");
         my $loginplugin = get_plugin($plugname);
+        unless ($loginplugin) {
+            $logger->error("Login plugin '$plugname' is not installed or registered.");
+            return $ua;
+        }
         my %loginargs   = get_plugin_parameters($plugname);
 
         my $loggedinua;
@@ -139,6 +147,7 @@ sub exec_login_plugin ($plugname) {
         }
 
         if ( ref($loggedinua) eq "Mojo::UserAgent" ) {
+            $loggedinua->request_timeout(60) unless $loggedinua->request_timeout;
             return $loggedinua;
         } else {
             $logger->error("Plugin did not return a Mojo::UserAgent object!");
@@ -212,11 +221,15 @@ sub exec_download_plugin ( $plugin, $input, $tempdir, @settings ) {
         return \%infohash;
     }
 
-    return ( error => "Plugin ran to completion but didn't provide a final URL or file path for us to use." );
+    return { error => "Plugin ran to completion but didn't provide a final URL or file path for us to use." };
 }
 
 # Execute a specified plugin on a file, described through its Redis ID.
 sub exec_metadata_plugin ( $plugin, $id, %args ) {
+    return _exec_metadata_plugin($plugin, $id, 1, %args);
+}
+
+sub _exec_metadata_plugin ( $plugin, $id, $generate_cover, %args ) {
 
     no warnings 'experimental::try';
 
@@ -232,7 +245,7 @@ sub exec_metadata_plugin ( $plugin, $id, %args ) {
     ( $_ = redis_decode($_) ) for ( $name, $title, $tags );
 
     # If the thumbnail hash is empty or undefined, we'll generate it here.
-    unless ( length $thumbhash ) {
+    if ( $generate_cover && !length $thumbhash ) {
         $logger->info("Thumbnail hash invalid, regenerating.");
         my $thumbdir = LANraragi::Model::Config->get_thumbdir;
         $thumbhash = "";

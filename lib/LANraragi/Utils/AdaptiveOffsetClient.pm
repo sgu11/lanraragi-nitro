@@ -23,7 +23,7 @@ sub new ($class, $base_url, $ua = undef) {
     return bless {url => "$url" =~ s{/+$}{}r, ua => $ua}, $class;
 }
 
-sub _request ($self, $path, $revision, $key, $payload, $pages = undef) {
+sub _request ($self, $path, $revision, $key, $payload, $pages = undef, $with_blank_margins = 0) {
     die "invalid_content_revision\n" unless $revision =~ /\A[0-9a-f]{64}\z/;
     my $metadata = encode_json({schema_version => 1, content_revision => $revision, $key => $payload});
     die "worker_metadata_limit\n" if length($metadata) > 65536;
@@ -43,6 +43,9 @@ sub _request ($self, $path, $revision, $key, $payload, $pages = undef) {
       && ($result->{algorithm_version} // '') eq LANraragi::Utils::AdaptiveOffsetVote::ALGORITHM_VERSION
       && ($result->{content_revision} // '') eq $revision && ($result->{request_sha256} // '') eq sha256_hex($metadata)
       && ref($result->{$key}) eq 'ARRAY';
+    if ($with_blank_margins) {
+        die "invalid_worker_response\n" unless ($result->{blank_margin_version} // 0) == 1;
+    }
     return $result->{$key};
 }
 
@@ -50,7 +53,7 @@ sub _score ($value, $max = 1) {
     return defined $value && !ref($value) && looks_like_number($value) && isfinite($value) && $value >= 0 && $value <= $max;
 }
 
-sub detect_pages ($self, $pages, $revision) {
+sub detect_pages ($self, $pages, $revision, $with_blank_margins = 0) {
     die "invalid_pages\n" unless ref($pages) eq 'ARRAY' && @$pages && @$pages <= 12;
     my %expected;
     my @input;
@@ -61,7 +64,8 @@ sub detect_pages ($self, $pages, $revision) {
         $expected{$index} = sha256_hex($bytes);
         push @input, {index => 0 + $index, sha256 => $expected{$index}, bytes_count => length($bytes)};
     }
-    my $result = $self->_request('/v1/pages', $revision, 'pages', \@input, $pages);
+    my $path = $with_blank_margins ? '/v1/pages-margin' : '/v1/pages';
+    my $result = $self->_request($path, $revision, 'pages', \@input, $pages, $with_blank_margins ? 1 : 0);
     die "incomplete_worker_pages\n" unless @$result == @$pages;
     my %seen;
     for my $page (@$result) {
@@ -73,6 +77,10 @@ sub detect_pages ($self, $pages, $revision) {
           && _score($page->{confidence}) && ($page->{reason} // '') =~ /\A(?:edge_complexity|wide_page|weak_edge_delta)\z/
           && _score($page->{source_width}, 100_000_000) && $page->{source_width} > 0
           && _score($page->{source_height}, 100_000_000) && $page->{source_height} > 0;
+        if ($with_blank_margins) {
+            my $margin = $page->{blank_margin};
+            die "invalid_worker_evidence\n" unless ref($margin) eq 'HASH' && _score($margin->{left}) && _score($margin->{right});
+        }
     }
     return $result;
 }

@@ -43,7 +43,7 @@ my $version_info;
 # Checks if the provided file is an image.
 # Uses non-capturing groups (?:) to avoid modifying the incoming argument.
 sub is_image {
-    return $_[0] =~ /^.+\.(?:png|jpg|gif|bmp|jpeg|jfif|webp|avif|heif|heic|jxl|)$/i;
+    return $_[0] =~ /^.+\.(?:png|jpg|gif|bmp|jpeg|jfif|webp|avif|heif|heic|jxl)$/i;
 }
 
 # Checks if the provided file is an archive.
@@ -73,7 +73,7 @@ sub render_api_response {
     $mojo->render(
         openapi => {
             operation      => $operation,
-            error          => $failed ? xml_escape($errormessage) : "",
+            error          => $failed ? xml_escape("$errormessage") : "",
             success        => $failed ? 0                         : 1,
             successMessage => $failed ? ""                        : xml_escape($successMessage),
         },
@@ -87,7 +87,7 @@ sub get_tag_with_namespace {
     my @values = split( ',', $tags );
 
     foreach my $tag (@values) {
-        my ( $namecheck, $value ) = split( ':', $tag );
+        my ( $namecheck, $value ) = split( ':', $tag, 2 );
         $namecheck = trim($namecheck);
         $value     = trim($value);
 
@@ -313,16 +313,28 @@ sub shasum_str {
     return $digest;
 }
 
+my $CSS_LIST_CACHE_MTIME;
+my @CSS_LIST_CACHE;
+
 sub get_css_list {
+
+    # Cache the theme filenames keyed by ./public/themes directory mtime so HTML
+    # page renders avoid repeated opendir/readdir calls.
+    my $mtime = ( stat("./public/themes") )[9];
+    if ( defined $mtime && defined $CSS_LIST_CACHE_MTIME && $mtime == $CSS_LIST_CACHE_MTIME && @CSS_LIST_CACHE ) {
+        return @CSS_LIST_CACHE;
+    }
 
     # Get all the available CSS sheets.
     my @css;
     opendir( my $dir, "./public/themes" ) or die $!;
     while ( my $file = readdir($dir) ) {
-        if ( $file =~ /.+\.css/ ) { push( @css, $file ); }
+        if ( $file =~ /^.+\.css$/ ) { push( @css, $file ); }
     }
     closedir($dir);
 
+    @CSS_LIST_CACHE       = @css;
+    $CSS_LIST_CACHE_MTIME = $mtime;
     return @css;
 }
 
@@ -363,7 +375,8 @@ sub generate_themes_header {
     my $self          = shift;
     my $asset_version = eval { $self->LRR_ASSET_VERSION };
     $asset_version = $self->LRR_VERSION unless defined $asset_version && length $asset_version;
-    my @css = get_css_list;
+    my @css          = get_css_list;
+    my $active_style = LANraragi::Model::Config->get_style;
 
     # Html that we'll insert in the header to declare all the available styles.
     my $html = "";
@@ -373,17 +386,18 @@ sub generate_themes_header {
 
         my $css_file = $css[$i];
         my ( $css_name, $css_color ) = css_default_data($css_file);
-        my $css_url = $self->url_for("/themes/$css_file?$asset_version");
+        my $safe_name = xml_escape($css_name);
+        my $css_url   = $self->url_for("/themes/$css_file?$asset_version");
 
         # If this is the default sheet, set it up as so.
-        if ( $css[$i] eq LANraragi::Model::Config->get_style ) {
+        if ( $css_file eq $active_style ) {
 
-            $html .= qq(<link rel="stylesheet" type="text/css" title="$css_name" href="$css_url">);
+            $html .= qq(<link rel="stylesheet" type="text/css" title="$safe_name" href="$css_url">);
 
             # Add the main color as a theme-color meta tag
             $html .= qq(<meta name="theme-color" content="$css_color">);
         } else {
-            $html .= qq(<link rel="alternate stylesheet" type="text/css" title="$css_name" href="$css_url">);
+            $html .= qq(<link rel="alternate stylesheet" type="text/css" title="$safe_name" href="$css_url">);
         }
     }
 

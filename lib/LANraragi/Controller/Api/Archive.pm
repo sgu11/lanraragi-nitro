@@ -12,11 +12,14 @@ use Mojo::JSON qw(decode_json);
 use File::Temp qw(tempdir tmpnam);
 use File::Basename;
 
-use LANraragi::Utils::Generic  qw(render_api_response is_archive get_bytelength exec_with_lock);
+use LANraragi::Utils::Generic  qw(render_api_response is_archive get_bytelength exec_with_lock exec_with_lock_pure);
 use LANraragi::Utils::Database qw(get_archive_json set_isnew);
 use LANraragi::Utils::Logging  qw(get_logger);
 use LANraragi::Utils::PageSide qw(store_user_first_spread_start);
 use LANraragi::Utils::AdaptiveOffsetState;
+use LANraragi::Utils::UploadValidation ();
+use LANraragi::Model::UploadOperation ();
+use LANraragi::Utils::RedisScript qw(evalsha_cached);
 use LANraragi::Utils::Redis    qw(redis_encode);
 use LANraragi::Utils::Path     qw(compat_path get_archive_path move_path);
 
@@ -54,6 +57,18 @@ sub serve_untagged_archivelist {
     $self->render( openapi => \@untagged );
 }
 
+sub _attach_upload_validation {
+    my ($arcdata, $redis, $id) = @_;
+    delete $arcdata->{upload_validation};
+    my $validation = eval {
+        my ($stored, $stamp, $file) = @{$redis->hmget($id, qw(upload_validation upload_validation_stamp file))};
+        defined($stored) && defined($stamp)
+            && LANraragi::Model::Dedup::ContentVerification::file_stamp($file) eq $stamp
+            ? decode_json($stored) : undef;
+    };
+    $arcdata->{upload_validation} = $validation if ref($validation) eq 'HASH';
+}
+
 sub serve_metadata {
     my $self  = shift->openapi->valid_input or return;
     my $id    = $self->stash('id');
@@ -62,12 +77,14 @@ sub serve_metadata {
     my $tachiyomi = is_tachiyomi_client($self);
     if ($tachiyomi) {
         if ( my $cached = get_tachiyomi_metadata_cache($id) ) {
+            _attach_upload_validation($cached, $redis, $id);
             $redis->quit;
             return $self->render( openapi => $cached );
         }
     }
 
     my $arcdata = get_archive_json( $redis, $id );
+    _attach_upload_validation($arcdata, $redis, $id) if $arcdata;
     $redis->quit;
 
     if ($arcdata) {
@@ -167,6 +184,24 @@ sub _upload_sha1_hex {
     return $sha->hexdigest;
 }
 
+sub upload_operation_status {
+    my $self = shift->openapi->valid_input or return;
+    my $uuid = $self->stash('operation_id');
+    $self->res->headers->cache_control('no-store');
+    my $digest;
+    unless (is_logged_in_api($self, 1)) {
+        $digest = $self->req->headers->header('X-LRR-Upload-Archive-SHA256');
+        # The general config cache can lag behind password protection being
+        # enabled. Check the authoritative flag before accepting a digest.
+        return $self->render(status => 401, json => {code => 'unauthorized'})
+            unless defined($digest) && ($self->LRR_CONF->get_redis_config->hget('LRR_CONFIG', 'enablepass') // '1') eq '0';
+    }
+    my $result = LANraragi::Model::UploadOperation::valid_id($uuid)
+        && LANraragi::Model::UploadOperation::status($self->LRR_CONF->get_redis, $uuid, $digest);
+    return $self->render(status => 404, openapi => {code => 'upload_operation_not_found'}) unless $result;
+    return $self->render(openapi => $result);
+}
+
 sub create_archive {
     my $self   = shift->openapi->valid_input or return;
     my $logger = get_logger( "Archive API ", "lanraragi" );
@@ -174,7 +209,6 @@ sub create_archive {
     # receive uploaded file
     my $upload            = $self->req->upload('file');
     my $expected_checksum = $self->req->param('file_checksum');    # optional
-
     # require file
     if ( !defined $upload || !$upload ) {
         return $self->render(
@@ -187,14 +221,49 @@ sub create_archive {
         );
     }
 
+    my $validation_raw = $self->req->param('archive_validation');
+    my $validation_request;
+    if (defined $validation_raw) {
+        $validation_request = eval {LANraragi::Utils::UploadValidation::parse_request($validation_raw)};
+        unless ($validation_request) {
+            my $error = $@;
+            my $failure = ref($error) eq 'HASH' ? $error
+                : {code => 'validation_invalid', error => 'Invalid archive_validation.'};
+            return $self->render(status => 422, openapi => {operation => 'upload', success => 0, %$failure});
+        }
+        unless ($upload && $upload->filename =~ /\.(?:zip|cbz)\z/i) {
+            return $self->render(status => 422, openapi => {operation => 'upload', success => 0,
+                code => 'unsupported_container', error => 'Validation v1 supports ZIP/CBZ uploads only.'});
+        }
+        if ($upload->size > LANraragi::Utils::UploadValidation::MAX_BYTES()) {
+            return $self->render(status => 422, openapi => {operation => 'upload', success => 0,
+                code => 'validation_limit_exceeded', error => 'Compressed archive exceeds byte limit.'});
+        }
+    }
+
+    my $uuid = $self->req->param('upload_operation_id');
+    my $sha = $self->req->param('archive_sha256');
+    my $operation;
+    if (defined($uuid) || defined($sha)) {
+        unless ($validation_request && LANraragi::Model::UploadOperation::valid_id($uuid)
+            && defined($sha) && $sha =~ /\A[0-9a-f]{64}\z/) {
+            return $self->render(status => 422, openapi => {operation => 'upload', success => 0,
+                code => 'validation_invalid', error => 'Operation tracking requires validation v1, a v4 UUID and lowercase archive SHA-256.'});
+        }
+        $operation = LANraragi::Model::UploadOperation::request($uuid, $sha, $upload->filename,
+            $validation_request->{manifest_sha256}, lc($expected_checksum // ''),
+            map {scalar $self->req->param($_) // ''} qw(category_id tags title summary));
+    }
+
     # checksum verification stage.
     if ($expected_checksum) {
         my $actual_checksum = _upload_sha1_hex($upload);
-        if ( $expected_checksum ne $actual_checksum ) {
+        if ( lc($expected_checksum) ne $actual_checksum ) {
             return $self->render(
                 openapi => {
                     operation => "upload",
                     success   => 0,
+                    code      => 'checksum_mismatch',
                     error     => "Checksum mismatch: expected $expected_checksum, got $actual_checksum."
                 },
                 status => 417
@@ -205,12 +274,7 @@ sub create_archive {
     my $filename   = $upload->filename;
     my $uploadMime = $upload->headers->content_type;
 
-    return unless exec_with_lock(
-        $self,
-        "upload:$filename",
-        "upload",
-        $filename,
-        sub {
+    my $upload_handler = sub {
 
             # metadata extraction
             my $catid   = $self->req->param('category_id');
@@ -272,8 +336,8 @@ sub create_archive {
                 );
             }
 
-            my ( $status_code, $id, $response_title, $message ) =
-              LANraragi::Model::Upload::handle_incoming_file( $tempfile, $catid, $tags, $title, $summary );
+            my ( $status_code, $id, $response_title, $message, $receipt ) =
+              LANraragi::Model::Upload::handle_incoming_file( $tempfile, $catid, $tags, $title, $summary, $validation_request, $operation );
 
             unless ( $status_code == 200 ) {
                 return $self->render(
@@ -281,7 +345,8 @@ sub create_archive {
                         operation => "upload",
                         success   => 0,
                         error     => $message,
-                        id        => $id
+                        id        => $id,
+                        %{$receipt // {}},
                     },
                     status => $status_code
                 );
@@ -291,12 +356,40 @@ sub create_archive {
                 openapi => {
                     operation => "upload",
                     success   => 1,
-                    id        => $id
+                    id        => $id,
+                    %{$receipt // {}},
                 },
                 status => 200
             );
+        };
+    my $validated_upload = sub {
+        my ($acquired) = exec_with_lock_pure(["upload:$filename"], $upload_handler, undef, 300);
+        return $self->render(status => 503, openapi => {operation => 'upload', success => 0,
+            code => 'archive_busy', error => 'An upload with this filename is being processed.'}) unless $acquired;
+    };
+    if ($operation) {
+        my $redis = $self->LRR_CONF->get_redis;
+        my $conflict = sub {
+            return $self->render(status => 409, openapi => {operation => 'upload', success => 0,
+                code => 'upload_operation_conflict', error => 'This operation ID belongs to another request.'});
+        };
+        my ($locked) = exec_with_lock_pure(["upload-operation:" . lc($uuid)], sub {
+            return $conflict->() unless LANraragi::Model::UploadOperation::begin_attempt($redis, $operation);
+            $validated_upload->();
+            LANraragi::Model::UploadOperation::failed_attempt($redis, $operation)
+                if ($self->res->code // 200) >= 400;
+        }, undef, 600);
+        unless ($locked) {
+            my $bound = $redis->hget($operation->{key}, 'fingerprint');
+            return $conflict->() if defined($bound) && $bound ne $operation->{fingerprint};
+            return $self->render(status => 503, openapi => {operation => 'upload', success => 0,
+                code => 'archive_busy', error => 'This upload operation is in progress.'});
         }
-    );
+    } elsif ($validation_request) {
+        $validated_upload->();
+    } else {
+        exec_with_lock($self, "upload:$filename", 'upload', $filename, $upload_handler);
+    }
 }
 
 # Serve an archive page from the temporary folder, using RenderFile.
@@ -312,7 +405,7 @@ sub get_file_list {
     my $self = shift->openapi->valid_input or return;
     my $id   = $self->stash('id');
 
-    my $force = $self->req->param('force') eq "true" || "0";
+    my $force = ($self->req->param('force') // '') eq "true" || "0";
     my $reader_json;
 
     eval { $reader_json = LANraragi::Model::Reader::build_reader_JSON( $self, $id, $force ); };
@@ -321,13 +414,10 @@ sub get_file_list {
     if ($err) {
         render_api_response( $self, "get_file_list", $err );
     } else {
-        # The filelist is stable for a given archive (ids are content-hashed)
-        # until force_reload or a metadata change that bumps the search-gen via
-        # invalidate_cache. Allow the browser to reuse it within a short window
-        # to skip a revalidation round-trip on reader re-open. Skip when force
-        # is requested (the caller explicitly wants a fresh fetch).
+        # Page order and display revisions can change without changing the ID.
+        # Revalidate the manifest before reusing browser image URLs.
         unless ($force) {
-            $self->res->headers->cache_control('private, max-age=300');
+            $self->res->headers->cache_control('private, no-cache');
             $self->res->headers->vary('Accept-Encoding');
         }
         $self->render( openapi => $reader_json );
@@ -521,36 +611,11 @@ sub update_progress {
     }
 
     my $page = $self->stash('page') || 0;
-    my $time = time();
-
-    # Undocumented parameter to force progress update
+    # Undocumented parameter to force progress update.
     my $force = $self->req->param('force') || 0;
 
-    my $redis     = $self->LRR_CONF->get_redis;
-    my $redis_cfg = $self->LRR_CONF->get_redis_config;
-    my $pagecount = $redis->hget( $id, "pagecount" );
-
     if ( LANraragi::Model::Config->enable_localprogress && !LANraragi::Model::Config->enable_authprogress ) {
-        render_api_response( $self, "update_progress", "Server-side Progress Tracking is disabled on this instance." );
-        $redis->quit();
-        $redis_cfg->quit();
-        return;
-    }
-
-    # This relies on pagecount, so you can't update progress for archives that don't have a valid pagecount recorded yet.
-    unless ( $pagecount || $force ) {
-        render_api_response( $self, "update_progress", "Archive doesn't have a total page count recorded yet." );
-        $redis->quit();
-        $redis_cfg->quit();
-        return;
-    }
-
-    # Safety-check the given page value.
-    unless ( $force || ( looks_like_number($page) && $page >= 0 && $page <= $pagecount ) ) {
-        render_api_response( $self, "update_progress", "Invalid progress value." );
-        $redis->quit();
-        $redis_cfg->quit();
-        return;
+        return render_api_response( $self, "update_progress", "Server-side Progress Tracking is disabled on this instance." );
     }
 
     return unless exec_with_lock(
@@ -559,12 +624,31 @@ sub update_progress {
         "update_progress",
         $id,
         sub {
+            my $redis = $self->LRR_CONF->get_redis;
+            my $pagecount = $redis->hget( $id, "pagecount" );
+            if ( $redis->sismember('LRR_DELETING', $id) || !$redis->exists($id) || (!$pagecount && !$force) ) {
+                $redis->quit();
+                return render_api_response( $self, "update_progress", "Archive doesn't have a total page count recorded yet." );
+            }
+            unless ( $force || ( looks_like_number($page) && $page >= 0 && $page <= $pagecount ) ) {
+                $redis->quit();
+                return render_api_response( $self, "update_progress", "Invalid progress value." );
+            }
 
-            # Just set the progress value.
-            $redis->hset( $id, "progress",     $page );
-            $redis->hset( $id, "lastreadtime", $time );
+            my $time = time();
+            # The archive may also be retired by a model caller outside this API lock.
+            my $committed = evalsha_cached( $redis, 'archive_progress_commit', <<'LUA', $id, $pagecount // '', $force ? 1 : 0, $page, $time );
+if redis.call('EXISTS', ARGV[1]) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', ARGV[1]) == 1 then return 0 end
+if ARGV[3] == '0' and redis.call('HGET', ARGV[1], 'pagecount') ~= ARGV[2] then return 0 end
+redis.call('HSET', ARGV[1], 'progress', ARGV[4], 'lastreadtime', ARGV[5])
+return 1
+LUA
             $redis->quit();
+            if (!$committed) {
+                return render_api_response( $self, "update_progress", "Archive changed while saving progress." );
+            }
 
+            my $redis_cfg = $self->LRR_CONF->get_redis_config;
             # Update total pages read statistic
             $redis_cfg->incr("LRR_TOTALPAGESTAT");
             $redis_cfg->quit();

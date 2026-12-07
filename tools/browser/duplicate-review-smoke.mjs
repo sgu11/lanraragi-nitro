@@ -28,6 +28,7 @@ const rows = Array.from({ length: 60 }, (_, n) => ({
 const calls = [];
 const errors = [];
 let rejectPairs = false;
+let pairsGate;
 let statusDelay = 0;
 let jobPolls = 0;
 let verifiedPairs = {};
@@ -54,6 +55,7 @@ await page.route("**/*", async (route) => {
     }
     if (url.pathname === "/api/duplicates/cover/stats") return json({ archives_total: 120, archives_with_coverhashes: 120, deck_size: 60, deck_target: 100 });
     if (url.pathname === "/api/duplicates/cover/pairs") {
+        if (pairsGate) await pairsGate.promise;
         if (rejectPairs) return json({ error: "fixture outage" }, 503);
         const status = url.searchParams.get("status") || "new";
         const filtered = rows.filter((row) => status === "all" || row.status === status);
@@ -119,7 +121,22 @@ try {
     assert.notEqual(await page.locator(".dupe-focus-card").getAttribute("data-pair"), firstPair);
 
     // All-state pagination must continue after an entirely reviewed first page.
+    pairsGate = Promise.withResolvers();
+    const previousPair = await page.locator(".dupe-focus-card").getAttribute("data-pair");
+    const previousQueue = await page.locator(".dupe-queue-item").count();
+    const statusRequests = () => calls.filter(({ path }) => path === "/api/duplicates/cover/status").length;
+    const previousStatusRequests = statusRequests();
     await page.selectOption("#status-select", "all");
+    assert.equal(await page.locator("#dupes-review-shell").getAttribute("aria-busy"), "true");
+    assert.equal(await page.locator(".dupe-focus-card").getAttribute("data-pair"), previousPair);
+    assert.equal(await page.locator(".dupe-queue-item").count(), previousQueue);
+    assert.equal(await page.locator("#dupes-active-stage").getAttribute("inert"), "");
+    assert.equal(await page.locator("#dupes-queue-list").getAttribute("inert"), "");
+    await page.locator("#status-select").evaluate((select) => select.blur());
+    await page.keyboard.press("v");
+    assert.equal(statusRequests(), previousStatusRequests, "Pending reload blocks review shortcuts");
+    pairsGate.resolve();
+    pairsGate = null;
     await page.waitForFunction(() => window.__duplicates.state.pairs.length === 24);
     await page.evaluate(() => {
         const d = window.__duplicates;
@@ -148,5 +165,6 @@ try {
     await writeFile(`${out}/checks.json`, JSON.stringify({ geometry, jobPolls, errors, passed: true }, null, 2));
     console.log(`Duplicate review Chromium checks passed. Evidence: ${out}`);
 } finally {
+    pairsGate?.resolve();
     await browser.close();
 }

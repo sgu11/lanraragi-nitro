@@ -113,7 +113,7 @@ sub build_tag_replace_hash {
 
 sub rewrite_tags {
     my ( $tags, $rules, $hash_replace_rules ) = @_;
-    return @$tags if ( !@$rules );
+    return @$tags if ( !@$rules && !( defined $hash_replace_rules && %$hash_replace_rules ) );
 
     unless ( defined $hash_replace_rules ) {
         ( $rules, $hash_replace_rules ) = build_tag_replace_hash($rules);
@@ -134,7 +134,7 @@ sub apply_rules {
         my $match = $rule->[1];
         my $value = $rule->[2];
         if ( $name eq 'remove' )        { return if ( lc $tag eq $match ); }
-        elsif ( $name eq 'remove_ns' )  { return if ( $tag =~ m/^$match:/i ); }
+        elsif ( $name eq 'remove_ns' )  { return if ( $tag =~ m/^\Q$match\E:/i ); }
         elsif ( $name eq 'replace_ns' ) { $tag =~ s/^\Q$match:/$value\:/i; }
         elsif ( $name eq 'strip_ns' )   { $tag =~ s/^\Q$match://i; }
         else { $tag = $value if ( lc $tag eq $match ); }

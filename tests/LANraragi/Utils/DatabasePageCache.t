@@ -20,6 +20,9 @@ close $fh;
 $redis->hset($old_id, file => $archive_path, tags => 'artist:someone', title => 'Old title',
     firstspreadstart => '4', firstspreadstart_reason => 'user_slide', firstspreadstart_revision => 2,
     pagefiles => '["old"]', firstspreadstart_status => 'detected');
+my $stamp = 'STAMPS_1_1234567890000';
+$redis->hset($old_id, stamps => qq{["$stamp"]});
+$redis->hset($stamp, archive_id => $old_id, content => 'Example', position => '0,0');
 my @path_clears;
 my @page_cache_clears;
 
@@ -44,4 +47,5 @@ ok(!defined $redis->hget($new_id, 'firstspreadstart'), 'old correction cleared o
 ok(!defined $redis->hget($new_id, 'pagefiles'), 'old page list cleared');
 is($redis->hget($new_id, 'firstspreadstart_revision'), 3, 'in-flight revision invalidated on rename');
 is($redis->hget($new_id, 'title'), 'Old title', 'unrelated archive metadata retained');
+is($redis->hget($stamp, 'archive_id'), $new_id, 'stamp ownership follows the archived identity');
 done_testing();

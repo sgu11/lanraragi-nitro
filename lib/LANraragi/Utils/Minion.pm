@@ -17,7 +17,7 @@ use LANraragi::Utils::Generic    qw(exec_with_lock_pure);
 use LANraragi::Utils::Logging    qw(get_logger);
 use LANraragi::Utils::Redis      qw(redis_decode);
 use LANraragi::Utils::RedisScript qw(evalsha_cached release_owned_lease);
-use LANraragi::Utils::Archive    qw(extract_thumbnail);
+use LANraragi::Utils::Archive    qw(extract_thumbnail copy_thumbnail);
 use LANraragi::Utils::Database   ();
 use LANraragi::Utils::Plugins    qw(get_downloader_for_url get_plugin get_plugin_parameters use_plugin);
 use LANraragi::Utils::String     qw(trim_url);
@@ -34,7 +34,6 @@ use LANraragi::Utils::Minion::Tachiyomi;
 
 use constant IS_UNIX => ( $Config{osname} ne 'MSWin32' );
 use constant INSTALL_LOCK_TTL => 300;
-use constant RESTORE_LOCK_TTL => 86400;
 
 sub _clear_thumbnail_job_lock {
     my ( $lock_key, $job_id ) = @_;
@@ -56,12 +55,18 @@ sub add_tasks {
 
     $minion->add_task(
         ingest_archive_file => sub {
-            my ( $job, $file, $lock_key, $lease_token ) = @_;
+            my ( $job, $file, $lock_key, $lease_token, $path_hex ) = @_;
             my $logger = get_logger( "Minion", "minion" );
             my $redis_cfg = LANraragi::Model::Config->get_redis_config;
             my $error;
 
             eval {
+                # JSON serializes strings, not raw Unix filename bytes. New
+                # jobs carry an exact byte payload; old queued jobs still work.
+                if ( defined $path_hex ) {
+                    die "Invalid archive path payload\n" unless $path_hex =~ /\A(?:[a-f0-9]{2})+\z/;
+                    $file = pack('H*', $path_hex);
+                }
                 require Shinobu;
                 die "Archive disappeared before ingest: $file\n" unless -e $file;
                 Shinobu::add_to_filemap( $redis_cfg, $file );
@@ -81,6 +86,29 @@ sub add_tasks {
             $job->finish( { file => $file } );
         }
     );
+
+    $minion->add_task(validated_upload_postprocess => sub {
+        my ($job, $id, $stamp) = @_;
+        my $redis = LANraragi::Model::Config->get_redis;
+        my $current = sub {
+            my ($owner, $recorded) = @{$redis->hmget($id, qw(upload_postprocess_job upload_validation_stamp))};
+            return ($owner // '') eq $job->id && ($recorded // '') eq $stamp
+                && LANraragi::Model::UploadOperation::matches_stamp($redis, $id, $stamp);
+        };
+        my ($acquired, $ready) = exec_with_lock_pure(["archive-write:$id"], sub {
+            return 0 unless $current->();
+            eval { extract_thumbnail(LANraragi::Model::Config->get_thumbdir, $id, 1, 1, 1); 1 }
+                or get_logger("Minion", "minion")->warn("Thumbnail generation failed for validated upload $id.");
+            eval { LANraragi::Utils::PageSide::enqueue_first_spread_start_detection($id) if $current->(); 1 }
+                or get_logger("Minion", "minion")->warn("First spread detection could not be queued for $id.");
+            return 1;
+        }, undef, 300);
+        die "Validated upload is still locked\n" unless $acquired;
+        return $job->finish({skipped => 'archive_changed'}) unless $ready;
+        my ($success, $failed) = LANraragi::Model::Plugins::exec_enabled_plugins_on_file($id, $current);
+        LANraragi::Utils::Database::invalidate_cache() if $success;
+        $job->finish({plugins_succeeded => $success, plugins_failed => $failed});
+    });
 
     $minion->add_task(
         thumbnail_task => sub {
@@ -130,7 +158,7 @@ sub add_tasks {
 
             eval {
                 my $use_jxl = LANraragi::Model::Config->get_jxlthumbpages;
-                my $format  = $use_jxl ? 'jxl' : 'jpg';
+                my $format = LANraragi::Model::Config->enable_avif_thumbnails ? 'avif' : $use_jxl ? 'jxl' : 'jpg';
 
                 # Extract first page of first archive without setting it as the archive's cover
                 $thumbname = extract_thumbnail( $thumbdir, $first_arc, 0, 0, 1 );
@@ -139,7 +167,7 @@ sub add_tasks {
                 my $tank_thumb = "$thumbdir/TA/$tank_id.$format";
                 make_path("$thumbdir/TA");
                 
-                copy( $thumbname, $tank_thumb ) or die "Could not copy thumbnail to tank path: $!";
+                copy_thumbnail($thumbname, $tank_thumb);
                 $thumbname = $tank_thumb;
             };
 
@@ -158,13 +186,23 @@ sub add_tasks {
         page_thumbnails => sub {
 
             my ( $job, @args )  = @_;
-            my ( $id,  $force ) = @args;
+            my ( $id,  $force, $token ) = @args;
 
             my $logger = get_logger( "Minion", "minion" );
             $logger->debug("Generating page thumbnails for archive $id...");
 
             # Get the number of pages in the archive
             my $redis = LANraragi::Model::Config->get_redis;
+            require LANraragi::Model::Archive;
+            my $owns_job = defined $token
+                ? LANraragi::Model::Archive::claim_page_thumbnail_job($redis, $id, $job->id, $token)
+                : (($redis->hget($id, 'thumbjob') // '') eq $job->id
+                    && !$redis->hexists($id, 'thumbjob_token') && !$redis->sismember('LRR_DELETING', $id));
+            unless ($owns_job) {
+                $redis->quit;
+                $job->finish({errors => [], skipped => 1});
+                return;
+            }
             my $pages = $redis->hget( $id, "pagecount" );
 
             my $use_hq   = LANraragi::Model::Config->get_hqthumbpages;
@@ -190,17 +228,19 @@ sub add_tasks {
                 foreach my $i (@keys) {
 
                     my $thumbname = "$thumbdir/$subfolder/$id/$i.$format";
-                    unless ( $force == 0 && -e $thumbname ) {
+                    my $status = "processed";
+                    unless ( $force == 0 && -s $thumbname ) {
                         $logger->debug("Generating thumbnail for page $i... ($thumbname)");
                         eval { $thumbname = extract_thumbnail( $thumbdir, $id, $i, 0, $use_hq ); };
                         if ($@) {
                             $logger->warn("Error while generating thumbnail: $@");
                             $errors->push($@);
+                            $status = "failed";
                         }
                     }
 
                     # Add page number to note field so it can be fetched by the API
-                    $job->note( $i => "processed", total_pages => $pages, id => $id );
+                    $job->note( $i => $status, total_pages => $pages, id => $id );
 
                 }
             };
@@ -220,11 +260,13 @@ sub add_tasks {
                 }
             };
 
-            $redis->hdel( $id, "thumbjob" );
-            $redis->quit;
-
+            $errors->push($@) if $@;
             my @err = $errors->values;
-            $job->finish( { errors => \@err } );
+            @err ? $job->fail({errors => \@err}) : $job->finish({errors => []});
+            if (!@err || ($job->info->{state} // '') eq 'failed') {
+                LANraragi::Model::Archive::release_page_thumbnail_job($redis, $id, $job->id, $token);
+            }
+            $redis->quit;
 
             # Crashes on Windows so don't run it there
             if (IS_UNIX) {
@@ -303,7 +345,7 @@ sub add_tasks {
 
             foreach my $tank_id (@tank_keys) {
                 my $use_jxl   = LANraragi::Model::Config->get_jxlthumbpages;
-                my $format    = $use_jxl ? 'jxl' : 'jpg';
+                my $format = LANraragi::Model::Config->enable_avif_thumbnails ? 'avif' : $use_jxl ? 'jxl' : 'jpg';
                 my $subfolder = substr( $tank_id, 0, 2 );
                 my $thumbname = "$thumbdir/$subfolder/$tank_id.$format";
 
@@ -318,7 +360,7 @@ sub add_tasks {
                         if (@archives) {
                             my $src = extract_thumbnail( $thumbdir, $archives[0], 0, 0, 1 );
                             make_path("$thumbdir/$subfolder");
-                            copy( $src, $thumbname ) or die "Could not copy tank thumbnail: $!";
+                            copy_thumbnail($src, $thumbname);
                         }
                     };
 
@@ -360,15 +402,16 @@ sub add_tasks {
             $logger->info("Processing uploaded file $file...");
 
             # Since we already have a file, this goes straight to handle_incoming_file.
-            my ( $status_code, $id, $title, $message ) =
-              LANraragi::Model::Upload::handle_incoming_file( $file, $catid, "", "", "" );
+            my ( $status_code, $id, $title, $message, $details ) =
+              LANraragi::Model::Upload::handle_incoming_file( $file, $catid, "", "", "", undef, undef, 1 );
             my $status = $status_code == 200 ? 1 : 0;
             $job->finish(
                 {   success  => $status,
                     id       => $id,
                     category => $catid,
                     title    => redis_decode($title),    # Fix display issues in the response
-                    message  => $message
+                    message  => $message,
+                    ( $details && $details->{existing_archive} ? (existing_archive => 1) : () )
                 }
             );
         }
@@ -434,8 +477,8 @@ sub add_tasks {
                     my $tag = "source:$og_url";
 
                     # Hand off the result to handle_incoming_file
-                    my ( $status_code, $id, $title, $message ) =
-                      LANraragi::Model::Upload::handle_incoming_file( $tempfile, $catid, $tag, "", "" );
+                    my ( $status_code, $id, $title, $message, $details ) =
+                      LANraragi::Model::Upload::handle_incoming_file( $tempfile, $catid, $tag, "", "", undef, undef, 1 );
                     my $status = $status_code == 200 ? 1 : 0;
 
                     $job->finish(
@@ -444,7 +487,8 @@ sub add_tasks {
                             id       => $id,
                             category => $catid,
                             title    => $title,
-                            message  => $message
+                            message  => $message,
+                            ( $details && $details->{existing_archive} ? (existing_archive => 1) : () )
                         }
                     );
                     return;
@@ -468,8 +512,8 @@ sub add_tasks {
                 my $tag = "source:$og_url";
 
                 # Hand off the result to handle_incoming_file
-                my ( $status_code, $id, $title, $message ) =
-                  LANraragi::Model::Upload::handle_incoming_file( $tempfile, $catid, $tag, "", "" );
+                my ( $status_code, $id, $title, $message, $details ) =
+                  LANraragi::Model::Upload::handle_incoming_file( $tempfile, $catid, $tag, "", "", undef, undef, 1 );
                 my $status = $status_code == 200 ? 1 : 0;
 
                 eval {
@@ -483,7 +527,8 @@ sub add_tasks {
                         id       => $id,
                         category => $catid,
                         title    => $title,
-                        message  => $message
+                        message  => $message,
+                        ( $details && $details->{existing_archive} ? (existing_archive => 1) : () )
                     }
                 );
             };
@@ -527,16 +572,12 @@ sub add_tasks {
         failed => sub {
             my ( $minion, $job ) = @_;
             if ( $job->task eq 'page_thumbnails' ) {
-                my ($id) = @{ $job->args };
+                my ($id, undef, $token) = @{ $job->args };
                 return unless $id;
+                return if defined $token && ($job->info->{state} // '') ne 'failed';
+                require LANraragi::Model::Archive;
                 my $redis = LANraragi::Model::Config->get_redis;
-                my $script = <<'LUA';
-if redis.call('HGET', ARGV[1], 'thumbjob') == ARGV[2] then
-    return redis.call('HDEL', ARGV[1], 'thumbjob')
-end
-return 0
-LUA
-                evalsha_cached($redis, 'release_page_thumbnails', $script, $id, $job->id);
+                LANraragi::Model::Archive::release_page_thumbnail_job($redis, $id, $job->id, $token);
                 $redis->quit;
             } elsif ( $job->task eq 'thumbnail_task' || $job->task eq 'tank_thumbnail_task' ) {
                 my $lock_key = $job->args->[-1];
@@ -647,16 +688,7 @@ LUA
             $logger->info("Starting backup restoration...");
 
             eval {
-                my ($acquired) = exec_with_lock_pure(
-                    ["database-restore"],
-                    sub {
-                        # Restore from JSON with progress reporting
-                        LANraragi::Model::Backup::restore_from_JSON( $json_data, $job );
-                    },
-                    undef,
-                    RESTORE_LOCK_TTL
-                );
-                die "Another backup restore is already running.\n" unless $acquired;
+                LANraragi::Model::Backup::restore_job($json_data, $job);
 
                 $logger->info("Backup restored successfully");
 

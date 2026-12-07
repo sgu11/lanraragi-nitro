@@ -9,6 +9,7 @@ use Redis;
 use Config;
 use Encode;
 use URI::Escape;
+use Mojo::JSON qw(encode_json);
 use Mojo::URL;
 use File::Basename;
 use File::Temp qw(tempdir tempfile tmpnam);
@@ -16,7 +17,7 @@ use Digest::SHA qw(sha256_hex);
 use File::Find qw(find);
 
 use LANraragi::Utils::Archive  qw(extract_thumbnail validate_public_http_url verify_public_http_peer);
-use LANraragi::Utils::Database qw(invalidate_cache compute_id set_title set_tags set_summary add_archive_to_redis add_timestamp_tag add_pagecount add_arcsize);
+use LANraragi::Utils::Database qw(invalidate_cache compute_id resolve_archive_id set_title set_tags set_summary add_archive_to_redis add_timestamp_tag add_pagecount add_arcsize);
 use LANraragi::Utils::Logging  qw(get_logger);
 use LANraragi::Utils::Redis    qw(redis_encode);
 use LANraragi::Utils::Generic  qw(is_archive get_bytelength exec_with_lock_pure);
@@ -29,7 +30,9 @@ use LANraragi::Model::Plugins;
 use LANraragi::Model::Category;
 use LANraragi::Model::Archive;
 use LANraragi::Model::Dedup::CoverIndex ();
+use LANraragi::Model::UploadOperation ();
 use LANraragi::Utils::UploadCommit;
+use LANraragi::Utils::UploadValidation ();
 
 use constant IS_UNIX => ( $Config{osname} ne 'MSWin32' );
 use constant DOWNLOAD_MAX_ATTEMPTS       => 5;
@@ -67,6 +70,14 @@ sub _download_http_hop ( $ua, $url, $ip ) {
     return $tx;
 }
 
+sub _replay_upload ($record, $filename) {
+    my $duplicate = $record->{duplicate};
+    return ($duplicate ? 409 : 200, $record->{id}, $filename,
+        $duplicate ? 'The exact validated archive already exists.' : 'Upload already committed.',
+        {pagecount => $record->{pagecount}, validation => $record->{validation},
+            ($duplicate ? (code => 'exact_duplicate') : ())});
+}
+
 # Handle files uploaded by the user, or downloaded from remote endpoints.
 
 # Process a file.
@@ -77,7 +88,7 @@ sub _download_http_hop ( $ua, $url, $ip ) {
 # You can also specify tags to add to the metadata for the processed file before autoplugin is ran. (if it's enabled)
 #
 # Returns an HTTP status code, the ID and title of the file, and a status message.
-sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
+sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary, $validation_request = undef, $operation = undef, $classify_existing = 0 ) {
 
     my ( $filename, $dirs, $suffix ) = fileparse( $tempfile, qr/\.[^.]*/ );
     $filename = $filename . $suffix;
@@ -90,7 +101,8 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
     }
 
     # Compute an ID here
-    my $id = compute_id($tempfile);
+    my $prefix_id = compute_id($tempfile);
+    my $id = $prefix_id;
     $logger->debug("ID of uploaded file $filename is $id");
 
     # Future home of the file
@@ -102,11 +114,19 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
     my $redis        = LANraragi::Model::Config->get_redis;
     my $redis_search = LANraragi::Model::Config->get_redis_search;
     my $redis_config = LANraragi::Model::Config->get_redis_config;
-    my $replace_dupe = LANraragi::Model::Config->get_replacedupe;
+    $id = resolve_archive_id($tempfile, $prefix_id, $redis);
+    # A different full-content variant must not replace or name-conflict with
+    # the archive whose prefix happens to match it.
+    if ( $id ne $prefix_id ) {
+        my ( $stem, undef, $extension ) = fileparse($filename, qr/\.[^.]*/);
+        $filename = "$stem--$id$extension";
+        $output_file = create_path($userdir . '/' . $filename);
+    }
+    my $replace_dupe = !$validation_request && LANraragi::Model::Config->get_replacedupe;
     my $isdupe       = $redis->exists($id) && -e get_archive_path( $redis, $id );
 
     # Stop here if file is a dupe and replacement is turned off.
-    if ( ( -e $output_file || $isdupe ) && !$replace_dupe ) {
+    if ( !$classify_existing && !$validation_request && ( -e $output_file || $isdupe ) && !$replace_dupe ) {
 
         # Trash temporary file
         unlink_path $tempfile;
@@ -140,21 +160,50 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
         return ( 500, $id, $filename, "The file couldn't be moved to your content folder: $move_error" );
     }
 
+    my $receipt;
+    if ($validation_request) {
+        $receipt = eval {LANraragi::Utils::UploadValidation::verify_staged($staging_file, $validation_request)};
+        unless ($receipt) {
+            my $error = $@;
+            unlink_path($staging_file);
+            _close_upload_redis_handles($redis, $redis_search, $redis_config);
+            my $failure = ref($error) eq 'HASH' ? $error
+                : {code => 'validation_unavailable', error => 'Upload validation failed.'};
+            return ($failure->{code} eq 'validation_unavailable' ? 503 : 422,
+                $id, $filename, $failure->{error}, {code => $failure->{code}});
+        }
+    }
+    my $public_receipt = $receipt ? {pagecount => $receipt->{pagecount}, validation => $receipt->{validation}} : {};
+
+    if ($operation) {
+        my $prior = LANraragi::Model::UploadOperation::result($redis, $operation);
+        if ($receipt->{_full_sha256} ne $operation->{archive_sha256} || $prior) {
+            unlink_path($staging_file);
+            _close_upload_redis_handles($redis, $redis_search, $redis_config);
+            return (422, $id, $filename, 'ZIP SHA-256 differs from archive_sha256.', {code => 'archive_sha256_mismatch'})
+                if $receipt->{_full_sha256} ne $operation->{archive_sha256};
+            return _replay_upload($prior, $filename);
+        }
+    }
+
     my $cleanup_warning = "";
-    my $commit = sub ($old_id, $old_path) {
+    my $commit = sub ($old_id, $old_path, $resume = 0) {
         my %previous = $redis->hgetall($id);
-        my $committed_name = LANraragi::Utils::UploadCommit::publish($staging_file, $output_file, $old_path, sub {
+        my $write = sub {
             my $name;
-            if (%previous) {
+            if (%previous && !$resume) {
                 # Same-ID replacement preserves user metadata and collection membership.
                 $name = $previous{title} // $filename;
                 $redis->hset($id, 'file', IS_UNIX ? encode_utf8($output_file) : $output_file);
-                $redis->hdel($id, qw(pagefiles pagecount arcsize));
+                $redis->hdel($id, qw(pagefiles pagecount arcsize upload_validation upload_validation_stamp upload_postprocess_job));
                 LANraragi::Model::Archive::invalidate_archive_path_cache($id);
                 LANraragi::Utils::PageCache::clear_by_id($id);
                 LANraragi::Utils::PageSide::clear_first_spread_start_detection($redis, $id);
             } else {
-                $name = add_archive_to_redis($id, IS_UNIX ? encode_utf8($output_file) : $output_file, $redis, $redis_search);
+                # Validation receipts count every verified image. Keep that
+                # contract and the committed page count identical.
+                $name = add_archive_to_redis($id, IS_UNIX ? encode_utf8($output_file) : $output_file,
+                    $redis, $redis_search, $validation_request ? '' : undef);
             }
             LANraragi::Model::Dedup::CoverIndex::invalidate_cover_dedup_signals($redis, $redis_config, $id);
             set_tags($id, $tags) if $tags;
@@ -162,6 +211,8 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
             set_summary($id, $summary) if $summary;
             add_timestamp_tag($redis, $id);
             add_pagecount($redis, $id);
+            die "Committed page count differs from validated upload\n"
+                if $receipt && ($redis->hget($id, 'pagecount') // -1) != $receipt->{pagecount};
             add_arcsize($redis, $id);
             if ($tags) {
                 for my $tag (split /,\s?/, $tags) {
@@ -173,11 +224,36 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
                 }
             }
             $redis_config->hset("LRR_FILEMAP", $output_file, $id);
+            $redis_config->sadd('LRR_SPLIT_PREFIXES', $prefix_id) if $id ne $prefix_id;
             $redis_config->hdel("LRR_FILEMAP", $old_path)
                 if defined $old_path && "$old_path" ne "$output_file";
             $redis_config->hdel("LRR_FILEMAP_PENDING", $output_file);
+            if ($receipt) {
+                LANraragi::Model::Category::add_to_category($catid, $id) if $catid;
+                invalidate_cache();
+                my $stamp = LANraragi::Model::Dedup::ContentVerification::file_stamp($output_file);
+                # Queue while holding archive-write. The worker checks the committed
+                # receipt before publishing anything, even if the writer rolls back.
+                my $job_id = eval { LANraragi::Model::Config->get_minion->enqueue(validated_upload_postprocess => [$id, $stamp]
+                    => {attempts => 5}) };
+                $logger->warn('Unable to queue validated upload postprocessing.') unless $job_id;
+                if ($operation) {
+                    LANraragi::Model::UploadOperation::finish($redis, $operation, $id, $public_receipt, $stamp, 0, $job_id);
+                } else {
+                    $redis->hmset($id, upload_validation => encode_json($receipt->{validation}), upload_validation_stamp => $stamp,
+                        upload_postprocess_job => $job_id // '');
+                }
+            }
             return $name;
-        }, sub {
+        };
+        if ($resume) {
+            my $name = $write->();
+            unlink_path($staging_file);
+            return $name;
+        }
+        $redis->hset($operation->{key}, 'publishing',
+            LANraragi::Model::UploadOperation::publication_identity($id, $output_file, $staging_file)) if $operation;
+        my $committed_name = LANraragi::Utils::UploadCommit::publish($staging_file, $output_file, $old_path, $write, sub {
             if (%previous) {
                 set_title($id, LANraragi::Utils::Redis::redis_decode($previous{title} // ''));
                 set_tags($id, LANraragi::Utils::Redis::redis_decode($previous{tags} // ''));
@@ -196,7 +272,8 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
                 $redis_config->hdel("LRR_FILEMAP", $output_file);
             }
             invalidate_cache();
-        });
+            $redis->hdel($operation->{key}, 'publishing') if $operation;
+        }, $operation ? sub { LANraragi::Model::UploadOperation::result($redis, $operation) } : undef);
         # Failure here cannot turn an installed replacement into a rollback:
         # the new archive is complete and the old ID is only stale metadata.
         if (defined $old_id && length($old_id) && $old_id ne $id && $redis->exists($old_id)) {
@@ -227,21 +304,71 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
             my $known_old_id = $known_dupe ? $id
               : (-e $output_file ? $redis_config->hget("LRR_FILEMAP", $output_file) : undef);
             my @locks = ("archive-write:$id");
+            push @locks, "archive-write:$prefix_id" if $prefix_id ne $id;
             push @locks, "archive-write:$known_old_id"
               if defined $known_old_id && length($known_old_id) && $known_old_id ne $id;
 
             my ( $ids_acquired, $decision ) = exec_with_lock_pure( [sort @locks], sub {
+                if ($operation) {
+                    my $prior = LANraragi::Model::UploadOperation::result($redis, $operation);
+                    return [200, undef, undef, $prior] if $prior;
+                }
+                return [503, "Archive identity changed during upload. Retry shortly.", {code => 'archive_busy'}]
+                    unless resolve_archive_id($staging_file, $prefix_id, $redis) eq $id;
                 # Another path may have changed this ID while locks were being
                 # acquired. Resolve the target again before making any changes.
                 my $current_dupe = $redis->exists($id) && -e get_archive_path($redis, $id);
                 my $old_id = $current_dupe ? $id
                   : (-e $output_file ? $redis_config->hget("LRR_FILEMAP", $output_file) : undef);
+                if ($receipt) {
+                    return [422, 'Staged archive changed after validation.', {code => 'archive_invalid'}]
+                        unless LANraragi::Model::Dedup::ContentVerification::file_stamp($staging_file) eq $receipt->{_stamp};
+                    if ($operation && -f $output_file) {
+                        my $intent = $redis->hget($operation->{key}, 'publishing');
+                        if (defined($intent)) {
+                            my $owner = $redis_config->hget('LRR_FILEMAP', $output_file);
+                            my $recorded_path = $redis->hget($id, 'file');
+                            return [409, 'Interrupted upload destination changed.', {code => 'archive_conflict'}]
+                                unless $intent eq LANraragi::Model::UploadOperation::publication_identity($id, $output_file, $output_file)
+                                    && (!defined $owner || $owner eq $id)
+                                    && (!defined $recorded_path || $recorded_path eq (IS_UNIX ? encode_utf8($output_file) : "$output_file"))
+                                    && LANraragi::Utils::UploadValidation::full_sha256($output_file) eq $receipt->{_full_sha256};
+                            return [200, $commit->(undef, undef, 1)];
+                        }
+                    }
+                    if ($current_dupe) {
+                        my $existing = get_archive_path($redis, $id);
+                        my $stamp = LANraragi::Model::Dedup::ContentVerification::file_stamp($existing);
+                        my $same = LANraragi::Utils::UploadValidation::full_sha256($existing) eq $receipt->{_full_sha256}
+                            && LANraragi::Model::Dedup::ContentVerification::file_stamp($existing) eq $stamp;
+                        LANraragi::Model::UploadOperation::finish($redis, $operation, $id, $public_receipt, $stamp, 1)
+                            if $same && $operation;
+                        return $same
+                            ? [409, 'The exact validated archive already exists.', {code => 'exact_duplicate', %$public_receipt}]
+                            : [409, 'The archive changed; existing content was preserved.', {code => 'archive_conflict'}];
+                    }
+                    return [409, 'Existing archive metadata was preserved.', {code => 'archive_conflict'}]
+                        if $redis->exists($id);
+                    return [409, 'A file already occupies the destination.', {code => 'filename_conflict'}]
+                        if -e $output_file || -l $output_file;
+                }
                 if ( defined $old_id && length($old_id) && $old_id ne $id
                     && (!defined $known_old_id || $old_id ne $known_old_id) ) {
                     return [409, "The destination changed during upload. Retry shortly."];
                 }
                 if ( ( -e $output_file || $current_dupe ) && !$replace_dupe ) {
-                    return [409, "This file or filename already exists in the Library. Enable replace duplicated archive to replace it."];
+                    my $existing_archive = 0;
+                    if ($classify_existing && $current_dupe) {
+                        my $existing = get_archive_path($redis, $id);
+                        $existing_archive = eval {
+                            my $stamp = LANraragi::Model::Dedup::ContentVerification::file_stamp($existing);
+                            LANraragi::Utils::UploadValidation::full_sha256($existing)
+                                eq LANraragi::Utils::UploadValidation::full_sha256($staging_file)
+                                && LANraragi::Model::Dedup::ContentVerification::file_stamp($existing) eq $stamp;
+                        };
+                    }
+                    return [409, "This file or filename already exists in the Library. Enable replace duplicated archive to replace it.",
+                        $existing_archive ? {existing_archive => 1} : undef];
                 }
                 my $old_path = $current_dupe ? get_archive_path($redis, $id)
                   : (-e $output_file ? $output_file : undef);
@@ -250,55 +377,82 @@ sub handle_incoming_file ( $tempfile, $catid, $tags, $title, $summary ) {
                 }
                 return [200, $commit->($old_id, $old_path)];
             }, undef, 300 );
-            return $ids_acquired ? $decision : [409, "The archive is being updated. Retry the upload shortly."];
+            return $ids_acquired ? $decision : [$receipt ? 503 : 409,
+                "The archive is being updated. Retry the upload shortly.", {code => 'archive_busy'}];
         }, undef, 300 );
         1;
     } or $error = $@ || 'Upload commit failed';
     _close_upload_redis_handles($redis, $redis_search, $redis_config);
     # UploadCommit keeps recovery copies if rollback failed; never discard them
     # merely because this request is returning an error.
-    return (500, $id, $filename, $error) if $error;
+    return (500, $id, $filename,
+        $receipt ? 'Upload publication failed; no validated receipt was committed.' : "$error",
+        $receipt ? {code => 'upload_commit_failed'} : {}) if $error;
+    if ($acquired && $result->[3]) {
+        unlink_path($staging_file);
+        return _replay_upload($result->[3], $filename);
+    }
     if ( !$acquired || $result->[0] != 200 ) {
         unlink_path($staging_file) if -e $staging_file;
-        return (409, $id, $filename, $acquired ? $result->[1] : "The destination is being updated. Retry the upload shortly.");
+        return ($acquired ? $result->[0] : 503, $id, $filename,
+            $acquired ? $result->[1] : "The destination is being updated. Retry the upload shortly.",
+            $acquired ? $result->[2] : {code => 'archive_busy'});
     }
     my $name = $result->[1];
+    return (200, $id, $name, "Validated upload committed.", $public_receipt) if $receipt;
 
-    # Generate thumbnail
-    my $thumbdir = LANraragi::Model::Config->get_thumbdir;
-    extract_thumbnail( $thumbdir, $id, 1, 1, 1 );
+    my $postprocess = sub {
+        # Generate thumbnail
+        my $thumbdir = LANraragi::Model::Config->get_thumbdir;
+        eval {extract_thumbnail($thumbdir, $id, 1, 1, 1); 1} or do {
+            $logger->warn('Upload committed; thumbnail generation needs retry.');
+            $cleanup_warning .= 'Thumbnail generation pending. ';
+            eval { LANraragi::Model::Config->get_minion->enqueue(thumbnail_task => [$thumbdir, $id, 0] => {attempts => 3}); };
+        };
 
-    eval { enqueue_first_spread_start_detection($id); };
-    if ($@) {
-        $logger->warn("Failed to enqueue first-spread-start detection for $id: $@");
-    }
-
-    $logger->debug("Running autoplugin on newly uploaded file $id...");
-
-    my ( $succ, $fail, $addedtags, $newtitle ) = LANraragi::Model::Plugins::exec_enabled_plugins_on_file($id);
-    my $successmsg = $cleanup_warning . "$succ Plugins used successfully, $fail Plugins failed, $addedtags tags added. ";
-
-    if ( $newtitle ne "" ) {
-        $name = $newtitle;
-    }
-
-    if ($catid) {
-        $logger->debug("Adding uploaded file to category $catid");
-
-        my ( $catsucc, $caterr ) = LANraragi::Model::Category::add_to_category( $catid, $id );
-        if ($catsucc) {
-            my %category = LANraragi::Model::Category::get_category($catid);
-            my $catname  = $category{name};
-            $successmsg .= "Added to Category '$catname'!";
-        } else {
-            $successmsg .= "Couldn't add to Category: $caterr";
+        eval { enqueue_first_spread_start_detection($id); };
+        if ($@) {
+            $logger->warn("Failed to enqueue first-spread-start detection for $id: $@");
         }
+
+        $logger->debug("Running autoplugin on newly uploaded file $id...");
+
+        my ($succ, $fail, $addedtags, $newtitle) = (0, 0, 0, '');
+        eval {($succ, $fail, $addedtags, $newtitle) = LANraragi::Model::Plugins::exec_enabled_plugins_on_file($id); 1}
+            or do {
+                $logger->warn('Upload committed; metadata plugins need retry.');
+                $cleanup_warning .= 'Metadata plugins need retry. ';
+            };
+        my $successmsg = $cleanup_warning . "$succ Plugins used successfully, $fail Plugins failed, $addedtags tags added. ";
+
+        if ( $newtitle ne "" ) {
+            $name = $newtitle;
+        }
+
+        if ($catid) {
+            $logger->debug("Adding uploaded file to category $catid");
+
+            my ( $catsucc, $caterr ) = LANraragi::Model::Category::add_to_category( $catid, $id );
+            if ($catsucc) {
+                my %category = LANraragi::Model::Category::get_category($catid);
+                my $catname  = $category{name};
+                $successmsg .= "Added to Category '$catname'!";
+            } else {
+                $successmsg .= "Couldn't add to Category: $caterr";
+            }
+        }
+
+        # Invalidate search cache ourselves, Shinobu won't do it since the file is already in the database
+        invalidate_cache();
+
+        return ( 200, $id, $name, $successmsg, $public_receipt );
+    };
+    my @response = eval {$postprocess->()};
+    if ($@) {
+        $logger->warn('Upload committed; optional postprocessing needs retry.');
+        return (200, $id, $name, 'Upload committed; optional postprocessing needs retry.', $public_receipt);
     }
-
-    # Invalidate search cache ourselves, Shinobu won't do it since the file is already in the database
-    invalidate_cache();
-
-    return ( 200, $id, $name, $successmsg );
+    return @response;
 }
 
 # Download the given URL, using the given Mojo::UserAgent object.

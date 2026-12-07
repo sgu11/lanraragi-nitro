@@ -5,8 +5,9 @@ use warnings;
 use utf8;
 
 use Redis;
-use POSIX      qw(strftime);
-use Mojo::Util qw(xml_escape);
+use POSIX       qw(strftime);
+use Mojo::Util  qw(xml_escape);
+use URI::Escape qw(uri_escape_utf8);
 
 use LANraragi::Utils::Generic  qw(get_tag_with_namespace);
 use LANraragi::Utils::Archive  qw(get_filelist);
@@ -52,15 +53,17 @@ sub generate_opds_catalog {
 
     foreach my $cat (@cats) {
 
-        for ( values %{$cat} ) { $_ = xml_escape($_); }
-
-        # If the category doesn't have a search string, we can add the total count of archives to the entry.
-        if ( $cat->{search} eq "" ) {
+        # If the category doesn't have a search string, compute count before escaping scalars.
+        if ( ( $cat->{search} // "" ) eq "" && ref( $cat->{archives} ) eq 'ARRAY' ) {
             $cat->{count} = scalar @{ $cat->{archives} };
         }
 
-        if ( $cat->{id} eq $cat_id ) {
+        if ( ( $cat->{id} // "" ) eq $cat_id ) {
             $cat->{active} = 1;
+        }
+
+        for ( values %{$cat} ) {
+            $_ = xml_escape($_) if defined $_ && !ref($_);
         }
     }
 
@@ -68,17 +71,25 @@ sub generate_opds_catalog {
     @list = sort { lc( $a->{title} ) cmp lc( $b->{title} ) } @list;
     @cats = sort { lc( $a->{name} ) cmp lc( $b->{name} ) } @cats;
 
+    my $safe_key  = defined $api_key && length($api_key) ? xml_escape( uri_escape_utf8($api_key) ) : "";
+    my $safe_cat  = length($cat_id)                      ? xml_escape( uri_escape_utf8($cat_id) )  : "";
+    my $nextpage  = $start + scalar @list;
+    my $has_next  = ( @list && $nextpage < $filtered ) ? 1 : 0;
+    my $cat_param = $safe_cat ? "&amp;category=$safe_cat" : "";
+
     return $mojo->render_to_string(
         template      => "opds",
         arclist       => \@list,
         catlist       => \@cats,
         nocat         => $cat_id eq "",
-        nextpage      => $start + scalar @list,
-        title         => $mojo->LRR_CONF->get_htmltitle,
-        motd          => $mojo->LRR_CONF->get_motd,
-        version       => $mojo->LRR_VERSION,
-        api_key_query => $api_key ? "?key=" . $api_key     : "",
-        api_key_and   => $api_key ? "&amp;key=" . $api_key : ""
+        nextpage      => $nextpage,
+        has_next      => $has_next,
+        cat_and       => $cat_param,
+        title         => xml_escape( $mojo->LRR_CONF->get_htmltitle // "" ),
+        motd          => xml_escape( $mojo->LRR_CONF->get_motd      // "" ),
+        version       => xml_escape( $mojo->LRR_VERSION             // "" ),
+        api_key_query => $safe_key ? "?key=$safe_key"     : "",
+        api_key_and   => $safe_key ? "&amp;key=$safe_key" : ""
     );
 }
 
@@ -87,19 +98,21 @@ sub generate_opds_item {
     my ( $mojo, $id ) = @_;
 
     # If the user authentified to this via an API key, we need to carry it over to the OPDS links.
-    my $api_key = $mojo->req->param('key');
+    my $api_key  = $mojo->req->param('key');
+    my $safe_key = defined $api_key && length($api_key) ? xml_escape( uri_escape_utf8($api_key) ) : "";
 
     # Detailed pages just return a single entry instead of all the archives.
     my $arcdata = get_opds_data($id);
+    return unless $arcdata;
 
     return $mojo->render_to_string(
         template      => "opds_entry",
         arc           => $arcdata,
-        title         => $mojo->LRR_CONF->get_htmltitle,
-        motd          => $mojo->LRR_CONF->get_motd,
-        version       => $mojo->LRR_VERSION,
-        api_key_query => $api_key ? "?key=" . $api_key     : "",
-        api_key_and   => $api_key ? "&amp;key=" . $api_key : ""
+        title         => xml_escape( $mojo->LRR_CONF->get_htmltitle // "" ),
+        motd          => xml_escape( $mojo->LRR_CONF->get_motd      // "" ),
+        version       => xml_escape( $mojo->LRR_VERSION             // "" ),
+        api_key_query => $safe_key ? "?key=$safe_key"     : "",
+        api_key_and   => $safe_key ? "&amp;key=$safe_key" : ""
     );
 }
 
@@ -109,7 +122,10 @@ sub get_opds_data {
     my $redis = LANraragi::Model::Config->get_redis;
 
     my $file = get_archive_path( $redis, $id );
-    unless ( -e $file ) { return; }
+    unless ( defined $file && -e $file ) {
+        $redis->quit();
+        return;
+    }
 
     my $arcdata = get_archive_json( $redis, $id );
     $redis->quit();
@@ -158,7 +174,9 @@ sub _derive_opds_fields {
         $arcdata->{lastreaddate} = strftime( "%Y-%m-%dT%H:%M:%SZ", gmtime( $arcdata->{lastreadtime} ) );
     }
 
-    for ( values %{$arcdata} ) { $_ = xml_escape($_); }
+    for ( values %{$arcdata} ) {
+        $_ = xml_escape($_) if defined $_ && !ref($_);
+    }
 
     return;
 }
@@ -169,12 +187,20 @@ sub render_archive_page {
 
     my $redis   = $mojo->LRR_CONF->get_redis;
     my $archive = get_archive_path( $redis, $id );
+    $redis->quit();
+
+    unless ( defined $archive && -e $archive ) {
+        return $mojo->render( text => "Archive not found", status => 404 );
+    }
 
     # Parse archive to get its list of images
     my @images = get_filelist( $archive, $id );
+    unless (@images) {
+        return $mojo->render( text => "Archive has no pages", status => 404 );
+    }
 
     # If the page number is invalid, use the first page.
-    if ( $page > scalar @images ) {
+    if ( $page < 1 || $page > scalar @images ) {
         $page = 1;
     }
 

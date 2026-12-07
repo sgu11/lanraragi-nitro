@@ -30,6 +30,7 @@ let progressTracking = {
 let swiperAssetsPromise = null;
 let latestReleasePromise = null;
 const RELEASE_CACHE_KEY = "lrr.latestRelease.v1";
+const NOTIFIED_RELEASE_KEY = "lrr.notifiedRelease";
 const RELEASE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 export let pageSize = 100;
 export let isMultiSelectMode = false;
@@ -528,8 +529,10 @@ export function loadTagSuggestions() {
             });
 
             // Setup awesomplete for the tag search bar
-            new Awesomplete("#search-input", {
+            const tagSuggestions = new Awesomplete("#search-input", {
                 list: data,
+                statusNoResults: I18N.NoTagSuggestions,
+                statusXResults: I18N.TagSuggestionCount,
                 data(tag) {
                     // Format tag objects from the API into a format awesomplete likes.
                     let label = tag.text;
@@ -551,6 +554,14 @@ export function loadTagSuggestions() {
                     const before = this.input.value.match(/^.*(,|-)\s*-*|/)[0];
                     this.input.value = `${before + text}$, `;
                 },
+            });
+
+            // Apply highlighted suggestion when tab press is detected
+            $("#search-input").on("keydown.tab-select", (e) => {
+                if (e.key !== "Tab" || e.shiftKey) return;
+                if (!tagSuggestions.opened || !tagSuggestions.selected) return;
+                e.preventDefault();
+                tagSuggestions.select();
             });
         },
     );
@@ -754,10 +765,10 @@ export function updateCarousel(e) {
     }
     carouselDirty = false;
 
-    $("#carousel-empty").hide();
-    $("#carousel-loading").show();
-    $(".swiper-wrapper").hide();
-
+    const $carousel = $(".index-carousel-container").attr("aria-busy", "true");
+    if (!swiper.virtual.slides.length && $carousel.find("#carousel-empty").is(":hidden")) {
+        $("#carousel-loading").show();
+    }
     $("#reload-carousel").addClass("fa-spin");
 
     carouselGeneration += 1;
@@ -779,9 +790,11 @@ async function loadCarousel(endpoint, generation) {
             if (attempt > 0) {
                 await new Promise((resolve) => setTimeout(resolve, CAROUSEL_RETRY_DELAY_MS));
             }
+            if (generation !== carouselGeneration) return;
 
             const response = await fetch(new LRR.ApiURL(endpoint), { method: "GET" });
 
+            if (generation !== carouselGeneration) return;
             // Search engine still initializing: back off and retry
             if (response.status === 204) { continue; }
             if (!response.ok) {
@@ -797,11 +810,19 @@ async function loadCarousel(endpoint, generation) {
 
         throw new Error(`Search engine not initialized after ${CAROUSEL_MAX_RETRIES * CAROUSEL_RETRY_DELAY_MS}ms`);
     } catch (error) {
-        if (generation !== carouselGeneration) { return; }
-        LRR.showErrorToast(I18N.CarouselError, error);
-        $("#carousel-loading").hide();
-        $("#reload-carousel").removeClass("fa-spin");
+        if (generation === carouselGeneration) {
+            carouselDirty = true;
+            LRR.showErrorToast(I18N.CarouselError, error);
+        }
+    } finally {
+        if (generation === carouselGeneration) finishCarouselLoad();
     }
+}
+
+function finishCarouselLoad() {
+    $(".index-carousel-container").attr("aria-busy", "false");
+    $("#carousel-loading").hide();
+    $("#reload-carousel").removeClass("fa-spin");
 }
 
 /**
@@ -810,20 +831,15 @@ async function loadCarousel(endpoint, generation) {
  */
 function renderCarousel(results) {
     Perf.measure("index.carousel", () => {
-        swiper.virtual.removeAllSlides();
         const slides = results.data
             .map((archive) => LRR.buildThumbnailDiv(archive));
+        $(".index-carousel-container .swiper-wrapper").toggle(slides.length > 0);
+        swiper.virtual.removeAllSlides();
         swiper.virtual.appendSlide(slides);
         swiper.virtual.update();
     });
 
-    if (results.data.length === 0) {
-        $("#carousel-empty").show();
-    }
-
-    $("#carousel-loading").hide();
-    $(".swiper-wrapper").show();
-    $("#reload-carousel").removeClass("fa-spin");
+    $("#carousel-empty").toggle(results.data.length === 0);
 }
 
 // #endregion
@@ -889,13 +905,14 @@ export function enterSelectionCarouselMode() {
     $("#carousel-icon")[0].className = "fas fa-check-square";
     $("#carousel-title").text(I18N.MSMCarouselTitle);
 
-    // Clear all existing slides
-    swiper.virtual.removeAllSlides();
-    swiper.virtual.update();
+    // Selection takes ownership of the carousel while a search may be pending.
+    carouselGeneration += 1;
+    finishCarouselLoad();
+    swiper?.virtual.removeAllSlides();
+    swiper?.virtual.update();
 
     // Show selection hint as empty state
     $("#carousel-empty-text").text(I18N.MSMSelectionHint);
-    $("#carousel-loading").hide();
     $("#carousel-empty").show();
     $(".swiper-wrapper").hide();
 
@@ -1200,7 +1217,12 @@ export function checkVersion() {
                 }
             });
 
-            if (latestVersion > currentVersion) {
+            let notifiedRelease;
+            try {
+                notifiedRelease = localStorage.getItem(NOTIFIED_RELEASE_KEY);
+            } catch { /* Storage can be unavailable in private browsing. */ }
+
+            if (latestVersion > currentVersion && notifiedRelease !== data.tag_name) {
                 LRR.toast({
                     heading: I18N.IndexUpdateNotif(data.tag_name),
                     text: `<a href="${data.html_url}">${I18N.IndexUpdateNotif2}</a>`,
@@ -1208,7 +1230,12 @@ export function checkVersion() {
                     closeOnClick: false,
                     draggable: false,
                     hideAfter: 7000,
+                    pauseOnHover: false,
+                    pauseOnFocusLoss: false,
                 });
+                try {
+                    localStorage.setItem(NOTIFIED_RELEASE_KEY, data.tag_name);
+                } catch { /* Still show the notification when storage is unavailable. */ }
             }
         })
         .catch((error) => console.log("Error checking latest version.", error));

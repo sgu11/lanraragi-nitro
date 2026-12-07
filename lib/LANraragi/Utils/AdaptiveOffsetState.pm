@@ -31,7 +31,7 @@ sub _identity ($redis, $id) {
     my $file = get_archive_path($redis, $id);
     my $signature = _signature($file);
     my $hash = sha256_hex(encode_json([$id, $file_field, $revision // '0', $page_count // '0', $signature,
-        LANraragi::Utils::AdaptiveOffsetVote::ALGORITHM_VERSION]));
+        LANraragi::Utils::AdaptiveOffsetVote::MARGIN_ALGORITHM_VERSION]));
     return {id => $id, file => $file, file_field => $file_field // '', revision => $revision // '0',
         signature => $signature, page_count => $page_count // '0', hash => $hash, key => "LRR_ADAPTIVE_OFFSET:$id:$hash"};
 }
@@ -72,7 +72,7 @@ if redis.call('EXISTS', id) == 0 then return 0 end
 if (redis.call('HGET', id, 'firstspreadstart_revision') or '0') ~= revision then return 0 end
 if (redis.call('HGET', id, 'file') or '') ~= file then return 0 end
 if (redis.call('HGET', id, 'pagecount') or '0') ~= count then return 0 end
-redis.call('SET', key, payload, 'EX', 1800)
+redis.call('SET', key, payload, 'EX', 604800)
 redis.call('DEL', key .. ':pending', key .. ':error')
 return 1
 LUA
@@ -99,18 +99,18 @@ sub detect_and_store ($id) {
                 my $bytes = extract_single_file($identity->{file}, $files[$index]);
                 die "image_size_limit\n" unless defined $bytes && length($bytes) && length($bytes) <= 8 * 1024 * 1024;
                 if ($size + length($bytes) > 48 * 1024 * 1024 - 65536 - 8) {
-                    push @evidence, @{$client->detect_pages(\@pending, $identity->{hash})};
+                    push @evidence, @{$client->detect_pages(\@pending, $identity->{hash}, 1)};
                     @pending = ();
                     $size = 0;
                 }
                 push @pending, {index => $index, bytes => $bytes};
                 $size += length($bytes);
             }
-            push @evidence, @{$client->detect_pages(\@pending, $identity->{hash})};
+            push @evidence, @{$client->detect_pages(\@pending, $identity->{hash}, 1)};
             $result = LANraragi::Utils::AdaptiveOffsetAdapter::vote_archive($client, \@evidence, $identity->{hash}, scalar @files);
             $result->{status} = 'ready';
             $result->{contentRevision} = $identity->{hash};
-            $result->{algorithmVersion} = LANraragi::Utils::AdaptiveOffsetVote::ALGORITHM_VERSION;
+            $result->{algorithmVersion} = LANraragi::Utils::AdaptiveOffsetVote::MARGIN_ALGORITHM_VERSION;
             $result->{archiveId} = $id;
             $_->{archiveId} = $id for @{$result->{segments}};
             die "stale_archive\n" if _signature($identity->{file}) ne $identity->{signature};

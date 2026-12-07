@@ -6,10 +6,12 @@ use utf8;
 
 use Redis;
 use Mojo::JSON qw(decode_json encode_json);
+use List::Util qw(first);
 
 use LANraragi::Utils::Database qw(invalidate_cache);
 use LANraragi::Utils::Logging  qw(get_logger);
 use LANraragi::Utils::Redis    qw(redis_encode redis_decode);
+use LANraragi::Utils::RedisScript qw(evalsha_cached);
 
 # get_category_list()
 #   Returns a list of all the category objects.
@@ -44,21 +46,20 @@ sub get_static_category_list() {
 # get_categories_containing_archive(id)
 #   Returns a list of all the categories that contain the given archive.
 sub get_categories_containing_archive {
-    my $archive_id = shift;
+    my ( $archive_id, $static_categories ) = @_;
 
     my $logger = get_logger( "Categories", "lanraragi" );
     $logger->debug("Finding categories containing $archive_id");
 
-    my @categories = get_category_list();
-    @categories = grep { %$_{"search"} eq "" } @categories;
+    $static_categories //= [get_static_category_list()];
 
     my @filteredcats = ();
 
     # Check if the id is in any categories
-    for my $category (@categories) {
+    for my $category (@$static_categories) {
         my @archives = @{ $category->{"archives"} };
 
-        if ( grep( /^$archive_id$/, @archives ) ) {
+        if ( grep( $_ eq $archive_id, @archives ) ) {
             $logger->debug( "$archive_id is in '" . $category->{name} . "'" );
             push @filteredcats, $category;
         }
@@ -118,41 +119,33 @@ sub get_category {
 #   Otherwise, it'll be Static.
 #   If an existing category ID is supplied, said category will be updated with the given parameters.
 #   Returns the ID of the created/updated Category.
+my $create_category_script = <<'LUA';
+local timestamp, name, search, pinned = unpack(ARGV)
+local id = 'SET_' .. timestamp
+while redis.call('EXISTS', id) == 1 do
+    timestamp = timestamp + 1
+    id = 'SET_' .. timestamp
+end
+redis.call('HSET', id, 'archives', '[]', 'name', name, 'search', search, 'pinned', pinned)
+redis.call('SADD', 'LRR_CATEGORIES', id)
+return id
+LUA
+
 sub create_category {
 
     my ( $name, $favtag, $pinned, $cat_id ) = @_;
     my $redis = LANraragi::Model::Config->get_redis;
-
-    # Set all fields of the category object
-    my $is_new = 0;
-    unless ( length($cat_id) ) {
-        $cat_id = "SET_" . time();
-        $is_new = 1;
-
-        my $isnewkey = 0;
-        until ($isnewkey) {
-
-            # Check if the category ID exists, move timestamp further if it does
-            if ( $redis->exists($cat_id) ) {
-                $cat_id = "SET_" . ( time() + 1 );
-            } else {
-                $isnewkey = 1;
-            }
-        }
-
-        # Default values for new category
-        $redis->hset( $cat_id, "archives", "[]" );
-
+    my $encoded_name = redis_encode($name);
+    my $encoded_search = redis_encode($favtag);
+    if ( defined $cat_id && length($cat_id) ) {
+        $redis->hsetnx( $cat_id, "archives", "[]" );
+        $redis->hmset( $cat_id, name => $encoded_name, search => $encoded_search, pinned => $pinned );
+        # Restore IDs must remain visible when the set already contains other categories.
+        $redis->sadd( "LRR_CATEGORIES", $cat_id );
+    } else {
+        $cat_id = evalsha_cached( $redis, 'create_category', $create_category_script,
+            time(), $encoded_name, $encoded_search, $pinned );
     }
-
-    # Restore IDs must remain visible even when the maintained set already contains other categories.
-    $redis->hsetnx( $cat_id, "archives", "[]" );
-    $redis->sadd( "LRR_CATEGORIES", $cat_id );
-
-    # Set/update name, pin status and favtag
-    $redis->hset( $cat_id, "name",   redis_encode($name) );
-    $redis->hset( $cat_id, "search", redis_encode($favtag) );
-    $redis->hset( $cat_id, "pinned", $pinned );
 
     $redis->quit;
     invalidate_cache();
@@ -197,112 +190,131 @@ sub delete_category {
     }
 }
 
-# add_to_category(categoryid, arcid)
-#   Adds the given archive ID to the given category.
-#   Only valid if the category is Static.
-#   Returns 1 on success, 0 on failure alongside an error message.
-sub add_to_category {
+# Upload, batch tagging, restore and API calls all share this commit point.
+# Compare the ordered JSON list and recheck the mutation preconditions in Redis.
+my $update_membership_script = <<'LUA';
+local category, member, adding, before, after = unpack(ARGV)
+if redis.call('HGET', category, 'search') ~= '' then return 0 end
+if adding == '1' and (redis.call('EXISTS', member) == 0
+    or redis.call('SISMEMBER', 'LRR_DELETING', member) == 1) then return 0 end
+if redis.call('HGET', category, 'archives') ~= before then return 0 end
+redis.call('HSET', category, 'archives', after)
+return 1
+LUA
 
-    my ( $cat_id, $arc_id ) = @_;
+sub _update_membership {
+    my ( $cat_id, $arc_id, $adding ) = @_;
     my $logger = get_logger( "Categories", "lanraragi" );
     my $redis  = LANraragi::Model::Config->get_redis;
-    my $err    = "";
+    my $err;
 
-    if ( $redis->exists($cat_id) ) {
-
-        unless ( $redis->hget( $cat_id, "search" ) eq "" ) {
-            $err = "$cat_id is a favorite search/dynamic category, can't add archives to it.";
-            $logger->error($err);
-            $redis->quit;
-            return ( 0, $err );
+    for (1 .. 8) {
+        my ( $search, $previous ) = $redis->hmget( $cat_id, "search", "archives" );
+        unless ( defined $search || $redis->exists($cat_id) ) {
+            $err = "$cat_id doesn't exist in the database!";
+            last;
         }
-
-        unless ( $redis->exists($arc_id) ) {
+        if ( !defined($search) || length($search) ) {
+            $err = $adding
+                ? "$cat_id is a favorite search/dynamic category, can't add archives to it."
+                : "$cat_id is a favorite search, it doesn't contain archives.";
+            last;
+        }
+        if ( $adding && (!$redis->exists($arc_id) || $redis->sismember('LRR_DELETING', $arc_id)) ) {
             $err = "$arc_id does not exist in the database.";
-            $logger->error($err);
-            $redis->quit;
-            return ( 0, $err );
+            last;
         }
 
-        my @cat_archives;
-        my $archives_from_redis = $redis->hget( $cat_id, "archives" );
-        eval { @cat_archives = @{ decode_json($archives_from_redis) } };
-
-        if ($@) {
-            $err = "Couldn't deserialize archives in DB for $cat_id! Redis returned the following junk data: $archives_from_redis";
-            $logger->error($err);
-            $redis->quit;
-            return ( 0, $err );
+        my $archives = eval { decode_json($previous) };
+        if ( ref($archives) ne 'ARRAY' ) {
+            $err = "Couldn't deserialize archives in DB for $cat_id! Redis returned the following junk data: " . ( $previous // "" );
+            last;
         }
 
-        if ( "@cat_archives" =~ m/$arc_id/ ) {
-            $err = "$arc_id already present in category $cat_id, doing nothing.";
-            $logger->warn($err);
+        my $index = first { defined $archives->[$_] && $archives->[$_] eq $arc_id } 0 .. $#$archives;
+        if ( $adding && defined $index ) {
+            my $message = "$arc_id already present in category $cat_id, doing nothing.";
+            $logger->warn($message);
             $redis->quit;
-            return ( 1, $err );
+            return ( 1, $message );
+        }
+        if ( !$adding && !defined $index ) {
+            $redis->quit;
+            return ( 1, "" );
         }
 
-        push @cat_archives, $arc_id;
-        $redis->hset( $cat_id, "archives", encode_json( \@cat_archives ) );
+        if ($adding) {
+            push @$archives, $arc_id;
+        } else {
+            splice @$archives, $index, 1;
+        }
 
-        invalidate_cache();
-        $redis->quit;
-        return ( 1, $err );
+        if ( evalsha_cached( $redis, 'update_category_membership', $update_membership_script,
+                $cat_id, $arc_id, $adding, $previous, encode_json($archives) ) ) {
+            $redis->quit;
+            invalidate_cache();
+            return ( 1, "" );
+        }
     }
 
-    $err = "$cat_id doesn't exist in the database!";
+    $err //= "$cat_id changed while updating its archives. Retry the request.";
     $logger->warn($err);
     $redis->quit;
     return ( 0, $err );
 }
 
-# remove_from_category(categoryid, arcid)
-#   Removes the given archive ID from the given category.
-#   Only valid if the category is an Archive Set.
-#   Returns 1 on success, 0 on failure alongside an error message.
-sub remove_from_category {
+sub add_to_category { return _update_membership( @_, 1 ); }
 
-    my ( $cat_id, $arc_id ) = @_;
-    my $logger = get_logger( "Categories", "lanraragi" );
-    my $redis  = LANraragi::Model::Config->get_redis;
-    my $err    = "";
+sub remove_from_category { return _update_membership( @_, 0 ); }
 
-    if ( $redis->exists($cat_id) ) {
-
-        unless ( $redis->hget( $cat_id, "search" ) eq "" ) {
-            $err = "$cat_id is a favorite search, it doesn't contain archives.";
-            $logger->error($err);
-            $redis->quit;
-            return ( 0, $err );
-        }
-
-        my @cat_archives;
-        my $archives_from_redis = $redis->hget( $cat_id, "archives" );
-        eval { @cat_archives = @{ decode_json($archives_from_redis) } };
-
-        if ($@) {
-            $err = "Couldn't deserialize archives in DB for $cat_id! Redis returned the following junk data: $archives_from_redis";
-            $logger->error($err);
-            $redis->quit;
-            return ( 0, $err );
-        }
-
-        # Remove occurences of $cat_id in @cat_archives w. grep and array reassignment
-        my $index = 0;
-        $index++ until $cat_archives[$index] eq $arc_id || $index == scalar @cat_archives;
-        splice( @cat_archives, $index, 1 );
-
-        $redis->hset( $cat_id, "archives", encode_json( \@cat_archives ) );
-
-        invalidate_cache();
-        $redis->quit;
-        return ( 1, $err );
+# Deletion also removes members hidden by a dynamic category's current predicate.
+# Each list is updated atomically with concurrent category edits.
+sub remove_deleted_member {
+    my ($redis, $id) = @_;
+    my $script = <<'LUA';
+local raw = redis.call('HGET', ARGV[1], 'archives')
+if not raw or not string.match(raw, '^%s*%[') then return 0 end
+local ok, members = pcall(cjson.decode, raw)
+if not ok then return 0 end
+local retained = {}
+for _, member in ipairs(members) do
+    if member ~= ARGV[2] then table.insert(retained, member) end
+end
+if #members == #retained then return 0 end
+redis.call('HSET', ARGV[1], 'archives', #retained > 0 and cjson.encode(retained) or '[]')
+return 1
+LUA
+    for my $category (LANraragi::Utils::Database::all_category_ids($redis)) {
+        evalsha_cached($redis, 'remove_deleted_category_member', $script, $category, $id);
     }
+}
 
-    $err = "$cat_id doesn't exist in the database!";
-    $logger->warn($err);
-    $redis->quit;
-    return 0;
+# Publish one restored membership list instead of exposing intermediate lists.
+sub restore_category {
+    my ($redis, $id, $name, $search, $pinned, $members) = @_;
+    my $script = <<'LUA';
+local id, name, search, pinned, raw = unpack(ARGV)
+local members, seen, skipped = {}, {}, 0
+if search == '' then
+    for _, member in ipairs(cjson.decode(raw)) do
+        if redis.call('EXISTS', member) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', member) == 1 then
+            skipped = skipped + 1
+        elseif not seen[member] then
+            table.insert(members, member)
+            seen[member] = true
+        end
+    end
+end
+if pinned == '' then pinned = redis.call('HGET', id, 'pinned') or '0' end
+redis.call('HSET', id, 'name', name, 'search', search, 'pinned', pinned,
+    'archives', #members > 0 and cjson.encode(members) or '[]')
+redis.call('SADD', 'LRR_CATEGORIES', id)
+return skipped
+LUA
+    my $skipped = evalsha_cached($redis, 'restore_category', $script,
+        $id, redis_encode($name), redis_encode($search), $pinned // '', encode_json($members));
+    invalidate_cache();
+    return $skipped;
 }
 
 # get_bookmark_link()

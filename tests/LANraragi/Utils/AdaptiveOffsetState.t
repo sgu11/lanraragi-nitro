@@ -32,13 +32,14 @@ $state->redefine(extract_single_file => sub {
 });
 {
     package AdaptiveStateClient;
-    sub detect_pages ($self, $pages, $revision) {
+    sub detect_pages ($self, $pages, $revision, $with_blank_margins = 0) {
         $decode_calls++;
         push @batches, [map { $_->{index} } @$pages];
         die "503\n" if $mode eq 'worker_fail';
         die "503\n" if $mode eq 'large_fail' && @$pages && $pages->[0]{index} == 5;
         return [map { +{page_index => $_->{index}, sha256 => 'b' x 64, side => 'LEFT', confidence => 0.8,
-            reason => 'edge_complexity', source_width => 100, source_height => 200} } @$pages];
+            reason => 'edge_complexity', source_width => 100, source_height => 200,
+            ($with_blank_margins ? (blank_margin => {left => 0.01, right => 0.01}) : ())} } @$pages];
     }
     sub vote_groups ($self, $groups, $revision) {
         $vote_calls++;

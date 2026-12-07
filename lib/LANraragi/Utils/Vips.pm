@@ -111,7 +111,10 @@ if ($VIPS_LOADED) {
     *vips_thumbnail_buffer = sub { die "libvips is not loaded. Cannot call vips_thumbnail_buffer." };
     *vips_image_write_to_memory = sub { die "libvips is not loaded. Cannot call vips_image_write_to_memory." };
     *vips_cast = sub { die "libvips is not loaded. Cannot call vips_cast." };
+    *vips_embed = sub { die "libvips is not loaded. Cannot call vips_embed." };
+    *vips_extract_area = sub { die "libvips is not loaded. Cannot call vips_extract_area." };
     *vips_find_trim = sub { die "libvips is not loaded. Cannot call vips_find_trim." };
+    *vips_resize = sub { die "libvips is not loaded. Cannot call vips_resize." };
 }
 
 # Define VipsInterpretation enum values.
@@ -173,6 +176,26 @@ sub new_from_buffer ($buffer) {
     my $image = vips_image_new_from_buffer($buffer, length($buffer), "", undef);
     die "Error creating image from buffer: ".fetch_and_clear_error() if !$image;
     return $image;
+}
+
+# Opt-in upload validation must fail on damaged raster bytes, including loader
+# warnings. Existing reader/thumbnail decoding keeps its compatibility policy.
+sub validate_raster_buffer ($buffer) {
+    init('LANraragi');
+    my $loader = $vips_ffi->function('vips_image_new_from_buffer',
+        ['string', 'size_t', 'string'] => ['string', 'int', 'opaque'] => 'VipsImage');
+    my $image;
+    my $ok = eval {
+        $image = $loader->call($buffer, length($buffer), '', 'fail_on', 3, undef);
+        die "Raster loader failed\n" unless $image;
+        # Force the entire raster, rather than accepting header-only dimensions.
+        read_pixels($image);
+        1;
+    };
+    unref_image($image) if $image;
+    fetch_and_clear_error();
+    die "Raster could not be decoded\n" unless $ok;
+    return 1;
 }
 
 sub width ($image) {

@@ -30,9 +30,8 @@ sub index {
     my $redis = $self->LRR_CONF->get_redis;
 
     if ( $redis->exists($id) ) {
-        my %hash = $redis->hgetall($id);
-
-        my ( $name, $title, $tags, $summary, $file, $thumbhash ) = @hash{qw(name title tags summary file thumbhash)};
+        my ( $name, $title, $tags, $summary, $file, $thumbhash ) =
+          $redis->hmget( $id, qw(name title tags summary file thumbhash) );
 
         ( $_ = redis_decode($_) ) for ( $name, $title, $tags, $summary );
 

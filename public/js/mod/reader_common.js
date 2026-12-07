@@ -9,7 +9,7 @@ import * as ReaderCrop from "lrr-reader-crop";
 import { createReaderOverlay } from "lrr-reader-overlay";
 import { applyReaderSettingsUI } from "lrr-reader-options";
 import { createReaderImageLoader, createReaderPreloadQueue } from "lrr-reader-image-loader";
-import { replaceReaderImages } from "lrr-reader-display";
+import { getReaderPageSlots, replaceReaderImages } from "lrr-reader-display";
 import { createReaderStamps } from "lrr-reader-stamps";
 import { buildReaderNeighborSearch } from "lrr-reader-navigation";
 import I18N from "i18n";
@@ -73,7 +73,8 @@ const preloadQueue = createReaderPreloadQueue({
 });
 let preloadDirection = 1;
 let retainedDecodedSources = new Set();
-const INFINITE_SCROLL_WINDOW_RADIUS = 4;
+const INFINITE_SCROLL_WINDOW_BEHIND = 4;
+const INFINITE_SCROLL_WINDOW_AHEAD = 8;
 const PROGRESS_PERSISTENCE_DELAY_MS = 200;
 const READER_CURSOR_IDLE_DELAY_MS = 1000;
 const READER_CURSOR_WAKE_DISTANCE_PX = 200;
@@ -105,8 +106,9 @@ let mobileFullscreen = true;    // fork: auto-enter fullscreen on first reading 
 let spreadStart = "auto";       // fork: adaptive offset mode ("auto" on, "pair2" off)
 let detectedFirstSpreadStart = undefined; // fork: server-detected first interior spread anchor ("2"|"4"|"UNKNOWN"|undefined)
 let adaptiveOffsetState = null;
+let pendingAdaptiveOffset = null;
 let sharedAdaptiveEnabled = false;
-let cancelAdaptiveOffset = () => {};
+let abortAdaptiveOffsetRequest = () => {};
 let firstSpreadStart = 2;       // fork: first spread anchor (2 => pages 2-3, 4 => pages 3-4)
 let activeDisplayWindow = null; // fork: current rendered spread, including one-page vertical slides
 let activeDisplayWindowWasRequested = false;
@@ -168,6 +170,7 @@ const { updateArchiveOverlay, checkStampedPages, filterStampedOverlay } = create
 });
 let pageNaviState = true;
 let wakeLock = null;
+let wakeLockPending = false;
 let readerCursorIdleTimer = null;
 let readerCursorLastMousePosition = null;
 let appliedContainerLayoutSignature = null;
@@ -512,6 +515,8 @@ function goToNextArchiveAfterDelete() {
     const deletedId = id;
     let nextArchiveId = null;
 
+    LRR.notifyLibraryChange();
+
     if (archiveIds.length > 0) {
         if (archiveIndex === archiveIds.length - 1) {
             const nextIds = parseStoredArchiveIdList("nextArchiveIds");
@@ -753,6 +758,48 @@ export async function initializeAll(trackProgressLocally, authenticateProgress) 
     });
     $(document).on("click.filter-stamped", "#filter-stamped", filterStampedOverlay);
 
+    // Custom download and new tab context menu because preload uses blobs (because safari)
+    // and at download time the browser doesn't know the filename
+    $.contextMenu({
+        selector: ".reader-image",
+        build: ($trigger) => {
+            const src = $trigger.attr("src");
+            const element = $trigger[0];
+            const page = infiniteScroll
+                ? Number(element.id.replace(/^page-/, ""))
+                : getReaderPageSlots(getCurrentDisplayWindow(), mangaMode)
+                    .find(slot => slot.selector === `#${element.id}`)?.page;
+            if (!Number.isInteger(page) || !pages[page] || !src) return false;
+            const url = ReaderCrop.getOriginalImageSource(pages[page]);
+            const filename = getFilename(page)?.split("/").pop() || "page";
+            return {
+                items: {
+                    newTab: {
+                        name: I18N.OpenInNewTab,
+                        icon: "fas fa-arrow-up-right-from-square",
+                        callback: function() {
+                            LRR.openInNewTab(url);
+                        }
+                    },
+                    download: {
+                        name: I18N.SaveImage,
+                        icon: "fas fa-download",
+                        callback: function() {
+                            const link = document.createElement("a");
+                            link.href = src;
+                            link.download = filename;
+                            link.style.display = "none";
+
+                            document.body.appendChild(link);
+                            link.click();
+                            document.body.removeChild(link);
+                        }
+                    }
+                }
+            };
+        }
+    });
+
     // Return to index, re-applying the search/page state the user came from
     $(document).on("click.return-to-index", "#return-to-index", () => {
         returnToIndex();
@@ -880,6 +927,15 @@ export function loadContentData() {
         }
     };
 
+    const updateTankTags = function() {
+        return fetch(new LRR.ApiURL(`/api/tankoubons/${id}/tags`))
+            .then(r => r.ok ? r.json() : Promise.reject(new Error(I18N.ServerInfoError)))
+            .then(data => {
+                content.tags = data.tags || "";
+            })
+            .catch(err => LRR.showErrorToast(I18N.ServerInfoError, err));
+    };
+
     // If the ID is a Tank ID (TANK_xxxx), use the Tankoubon API for metadata
     if (id.startsWith("TANK_")) {
 
@@ -910,6 +966,7 @@ export function loadContentData() {
 
                 content.pages = pageOffset;
                 updateProgress(tank, id);
+                return updateTankTags();
             })
             .catch(err => LRR.showErrorToast(I18N.ServerInfoError, err));
     }
@@ -1121,7 +1178,7 @@ export function loadImages() {
         // For tanks: fetch pages for each archive and concatenate them
         Promise.all(
             content.chapters.map(arc =>
-                fetch(new LRR.ApiURL(`/api/archives/${arc.id}/files?force=${force}`))
+                fetch(new LRR.ApiURL(`/api/archives/${arc.id}/files?force=${force}&filesv=2`))
                     .then(r => r.ok ? r.json() : Promise.reject())
             )
         ).then(results => {
@@ -1130,8 +1187,24 @@ export function loadImages() {
             .finally(onFinally);
     }
     else {
-        Server.callAPI(`/api/archives/${id}/files?force=${force}`, "GET", null, I18N.ReaderArchiveError,
-            (data) => onLoad(data.pages),
+        Server.callAPI(`/api/archives/${id}/files?force=${force}&filesv=2`, "GET", null, I18N.ReaderArchiveError,
+            (data) => {
+                if (data.page_mapping && localStorage.getItem(`${id}-page-map-version`) !== data.page_mapping_version) {
+                    const key = `${id}-reader`;
+                    const stored = localStorage.getItem(key);
+                    if (stored && data.page_mapping[stored]) {
+                        const oldPageCount = Object.keys(data.page_mapping).length;
+                        localStorage.setItem(key, Number(stored) >= oldPageCount ? data.pages.length : data.page_mapping[stored]);
+                    }
+                    localStorage.setItem(`${id}-page-map-version`, data.page_mapping_version);
+                    if (state.trackProgressLocally && !(state.authenticateProgress && LRR.isUserLogged())) {
+                        progress = Number(localStorage.getItem(key) || 1) - 1;
+                    } else {
+                        progress = Number(data.progress || 1) - 1;
+                    }
+                }
+                onLoad(data.pages);
+            },
         ).finally(onFinally);
     }
 }
@@ -1212,7 +1285,7 @@ async function configurePageSlide() {
                 const direction = step * (mangaMode ? -1 : 1);
                 if (destination < 0 || destination > maxPage) return { direction, images: [] };
                 if (doublePageMode) {
-                    await Promise.all(getDoublePageInitialProbePages(destination, maxPage)
+                    await Promise.allSettled(getDoublePageInitialProbePages(destination, maxPage)
                         .filter(index => !preloadedDimensions[index]).map(index => prepareImage(index)));
                 }
                 if (!isCurrent()) return { direction, images: [] };
@@ -1256,7 +1329,7 @@ function updateBorderCropToggle() {
 
 function getReaderImageSource(index) {
     return ReaderCrop.getReaderImageSource({
-        rawSrc: pages[index],
+        rawSrc: ReaderCrop.getDisplayImageSource(pages[index]),
         index,
         enabled: cropBorders,
         dimensions: preloadedDimensions[index],
@@ -1284,12 +1357,34 @@ function toggleMobileFullscreen() {
     $("#toggle-mobile-fullscreen input").toggleClass("toggled");
 }
 
+function cancelAdaptiveOffset() {
+    abortAdaptiveOffsetRequest();
+    pendingAdaptiveOffset = null;
+}
+
+function applyPendingAdaptiveOffset() {
+    if (!pendingAdaptiveOffset || isReaderNavigationPending(readerCursor)) return false;
+    const result = pendingAdaptiveOffset;
+    pendingAdaptiveOffset = null;
+    if (result.archiveId !== id || spreadStart !== "auto" || !doublePageMode || infiniteScroll) return false;
+
+    adaptiveOffsetState = result;
+    detectedFirstSpreadStart = result.first_spread_start;
+    ({ firstSpreadStart } = spreadStartFlags(spreadStart, detectedFirstSpreadStart));
+    if (!activeDisplayWindow) return false;
+
+    const nextWindow = getDisplayWindow(currentPage, getSpreadState());
+    if (activeDisplayWindow.start === nextWindow.start && activeDisplayWindow.end === nextWindow.end) return false;
+    void goToPage(currentPage, { resetScroll: false });
+    return true;
+}
+
 function requestSharedAdaptiveOffset() {
     cancelAdaptiveOffset();
     if (!sharedAdaptiveEnabled || adaptiveOffsetState || spreadStart !== "auto" || !doublePageMode || infiniteScroll
         || !/^[a-f0-9]{40}$/.test(id)) return;
     const archiveId = id;
-    cancelAdaptiveOffset = loadAdaptiveOffset({
+    abortAdaptiveOffsetRequest = loadAdaptiveOffset({
         archiveId,
         request: async (signal) => {
             const response = await fetch(new LRR.ApiURL(`/api/archives/${archiveId}/adaptiveoffset`), { signal });
@@ -1298,10 +1393,8 @@ function requestSharedAdaptiveOffset() {
         },
         commit: (result) => {
             if (id !== archiveId || spreadStart !== "auto") return;
-            adaptiveOffsetState = result;
-            detectedFirstSpreadStart = result.first_spread_start;
-            setSpreadStart("auto");
-            if (currentPage >= 0 && doublePageMode && !infiniteScroll) goToPage(currentPage, { resetScroll: false });
+            pendingAdaptiveOffset = result;
+            applyPendingAdaptiveOffset();
         },
     });
 }
@@ -1439,6 +1532,7 @@ function initFullscreen() {
 function initInfiniteScrollView(initialPageReason = "default-first") {
     $("#Map").remove();
     $("#img_doublepage").remove();
+    $(".reader-image").first().removeAttr("srcset sizes");
     const firstSource = getReaderImageSource(0);
     $(".reader-image").first()
         .attr("id", "page-0")
@@ -1486,6 +1580,8 @@ function initInfiniteScrollView(initialPageReason = "default-first") {
         img.height = 800;
         img.width = 600;
         img.dataset.src = source;
+        img.dataset.aspectRatio = "600 / 800";
+        img.style.aspectRatio = img.dataset.aspectRatio;
         img.loading = "lazy";
         $(img).addClass("reader-image");
         $("#display").append(img);
@@ -1504,6 +1600,7 @@ function initInfiniteScrollView(initialPageReason = "default-first") {
         }
     });
 
+    appliedContainerLayoutSignature = null;
     applyContainerWidth();
     allImagesLoaded = $("#display .reader-image").toArray().every((img) => img.complete || !img.getAttribute("src"));
     if (shouldApplyInitialPageScroll(initialPageReason) && (window.scrollY === 0 || !allImagesLoaded)) {
@@ -1521,18 +1618,53 @@ function initInfiniteScrollView(initialPageReason = "default-first") {
 
 function materializeInfiniteScrollImage(img) {
     const source = img.dataset.src;
-    if (source && !img.getAttribute("src")) {
+    if (source && !img.getAttribute("src") && Date.now() >= Number(img.dataset.retryAt || 0)) {
+        img.onload = () => {
+            // Keep the decoded aspect ratio in HTML dimensions after eviction.
+            // CSS width/height:auto then reserves the identical scroll extent.
+            if (!img.naturalWidth || !img.naturalHeight) return;
+            img.width = img.naturalWidth;
+            img.height = img.naturalHeight;
+            img.dataset.aspectRatio = `${img.naturalWidth} / ${img.naturalHeight}`;
+            img.style.aspectRatio = img.dataset.aspectRatio;
+            pruneInfiniteScrollImages(currentPage);
+        };
+        img.onerror = () => {
+            img.dataset.retryAt = String(Date.now() + 5000);
+            img.removeAttribute("src");
+        };
+        // The explicit window owns preloading; native lazy loading can defer
+        // these offscreen pages until a fast scroll has already reached them.
+        img.loading = "eager";
         img.src = source;
     }
 }
 
 function materializeInfiniteScrollWindow(centerPage) {
-    const start = Math.max(0, centerPage - INFINITE_SCROLL_WINDOW_RADIUS);
-    const end = Math.min(maxPage, centerPage + INFINITE_SCROLL_WINDOW_RADIUS);
+    const start = Math.max(0, centerPage - INFINITE_SCROLL_WINDOW_BEHIND);
+    const end = Math.min(maxPage, centerPage + INFINITE_SCROLL_WINDOW_AHEAD);
     for (let page = start; page <= end; page++) {
         const img = document.getElementById(`page-${page}`);
         if (img) materializeInfiniteScrollImage(img);
     }
+    pruneInfiniteScrollImages(centerPage);
+}
+
+function pruneInfiniteScrollImages(centerPage) {
+    const start = Math.max(0, centerPage - INFINITE_SCROLL_WINDOW_BEHIND);
+    const end = Math.min(maxPage, centerPage + INFINITE_SCROLL_WINDOW_AHEAD);
+    document.querySelectorAll("#display .reader-image[src]").forEach((img) => {
+        const page = Number(img.id.replace("page-", ""));
+        const rect = img.getBoundingClientRect();
+        if (page >= start && page <= end || rect.bottom >= 0 && rect.top <= window.innerHeight) return;
+        // Avoid removing an in-flight image before its dimensions are known.
+        if (!img.complete || !img.naturalWidth) return;
+        img.width = img.naturalWidth;
+        img.height = img.naturalHeight;
+        img.dataset.aspectRatio = `${img.naturalWidth} / ${img.naturalHeight}`;
+        img.style.aspectRatio = img.dataset.aspectRatio;
+        img.removeAttribute("src");
+    });
 }
 
 function isEditableShortcutTarget(target) {
@@ -2127,13 +2259,13 @@ export async function goToPage(page, { resetScroll = true, preserveDisplayWindow
                 // Each writes to distinct preloadedDimensions/preloadedPromises
                 // keys, so concurrent loadImage calls don't clobber shared state.
                     const probePages = getDoublePageInitialProbePages(targetPage, maxPage);
-                    const probeResults = await Promise.all(
+                    const probeResults = await Promise.allSettled(
                         probePages.map((probePage) => (
                             preloadedDimensions[probePage] ? Promise.resolve() : loadImage(probePage)
                         ))
                     );
                     const probedImages = new Map(probePages.map((probePage, index) => (
-                        [probePage, probeResults[index]]
+                        [probePage, probeResults[index].status === "fulfilled" ? probeResults[index].value : undefined]
                     )));
                     if (!isCurrentNavigation(navigationId)) { return; }
 
@@ -2204,7 +2336,7 @@ export async function goToPage(page, { resetScroll = true, preserveDisplayWindow
                 prunePreloadedImages();
 
                 // update full image link
-                $("#imgLink").attr("href", pages[currentPage]);
+                $("#imgLink").attr("href", ReaderCrop.getOriginalImageSource(pages[currentPage]));
 
                 if (!isCurrentNavigation(navigationId)) { return; }
                 if (resetScroll) {
@@ -2219,7 +2351,8 @@ export async function goToPage(page, { resetScroll = true, preserveDisplayWindow
                 $("#i3").removeClass("loading").attr("aria-busy", "false");
             }
             const ranQueuedNavigation = runQueuedReaderNavigation();
-            if (!ranQueuedNavigation && !infiniteScroll) {
+            // Let the user's current and queued turns settle before re-pairing the display.
+            if (!ranQueuedNavigation && !infiniteScroll && !applyPendingAdaptiveOffset()) {
                 preloadImages();
             }
         } catch (error) {
@@ -2362,7 +2495,7 @@ async function loadImage(index, priority = "high") {
     const src = getReaderImageSource(index);
 
     const displayedImage = index === currentPage ? $("#img").get(0) : null;
-    if (!imageLoader.has(src) && displayedImage?.getAttribute("src") === src
+    if (!imageLoader.has(src) && (displayedImage?.getAttribute("src") === src || displayedImage?.currentSrc === new URL(src, location.href).href)
         && displayedImage.complete && displayedImage.naturalWidth > 0) {
         preloadedDimensions[index] = {
             width: displayedImage.naturalWidth,
@@ -2503,6 +2636,11 @@ function applyContainerWidth() {
         $(".reader-image").attr("style", "width: 100%");
     }
 
+    if (infiniteScroll) {
+        document.querySelectorAll("#display .reader-image").forEach((img) => {
+            img.style.aspectRatio = img.dataset.aspectRatio || `${img.width || 600} / ${img.height || 800}`;
+        });
+    }
     renderMarkers();
     if (infiniteScroll && currentPage >= 0) {
         document.getElementById(`page-${currentPage}`)?.scrollIntoView({ block: "nearest", behavior: "instant" });
@@ -2726,31 +2864,27 @@ function generateThumbnails() {
                     1;
 
                 const index = startPage + i - 2; // 0-based global
+                // Record readiness; observed owners retry 202 responses and
+                // clear spinners after decode. Do not replace their Blob source.
                 pageThumbnails.add(index);
-
-                // Live-update the page thumbnail in the overlay if it's visible
-                if ($(`#${index}_spinner`).attr("loaded") !== "true") {
-                    // Set image source to the thumbnail
-                    const thumbnailUrl = new LRR.ApiURL(`/api/archives/${notes.id}/thumbnail?page=${i}&cachebust=${Date.now()}`);
-                    $(`#${index}_thumb`).attr("src", thumbnailUrl);
-                    $(`#${index}_spinner`).attr("loaded", true);
-                    $(`#${index}_spinner`).hide();
-                }
             }
         }
     };
 
-    const fetchThumbsForArc = function(arc) {
+    const fetchThumbsForArc = function(arc, retries = 3) {
         fetch(new LRR.ApiURL(`/api/archives/${arc.id}/files/thumbnails`), {
             method: "POST",
         })
             .then(response => {
+                if (response.status === 423 && retries > 0) {
+                    setTimeout(() => fetchThumbsForArc(arc, retries - 1), 1000);
+                    return;
+                }
                 if (response.status === 200) {
                     // Thumbnails are already generated, there's nothing to do. Very nice!
                     for (let idx = arc.startPage - 1; idx < arc.endPage; idx++) {
                         pageThumbnails.add(idx);
                     }
-                    $(".ttspinner").hide();
                     return;
                 }
                 if (response.status === 202) {
@@ -3108,7 +3242,7 @@ jQuery(() => {
 });
 
 async function requestWakeLock() {
-    if (wakeLock !== null) {
+    if (wakeLock !== null || wakeLockPending) {
         return;
     }
     if (!("wakeLock" in navigator)) {
@@ -3116,19 +3250,30 @@ async function requestWakeLock() {
         return;
     }
 
+    wakeLockPending = true;
     try {
-        wakeLock = await navigator.wakeLock.request();
+        const lock = await navigator.wakeLock.request();
+        if (!autoNextPage) {
+            lock.release().catch((error) => console.warn("Error releasing wake lock:", error));
+            return;
+        }
+        if (lock.released) return;
 
-        wakeLock.addEventListener("release", () => {
-            wakeLock = null;
+        wakeLock = lock;
+        lock.addEventListener("release", () => {
+            if (wakeLock === lock) wakeLock = null;
         });
     } catch (err) {
         console.warn("Error acquiring wake lock:", err);
+    } finally {
+        wakeLockPending = false;
     }
 }
 
 function releaseWakeLock() {
     if (wakeLock !== null) {
-        wakeLock.release();
+        const lock = wakeLock;
+        wakeLock = null;
+        lock.release().catch((error) => console.warn("Error releasing wake lock:", error));
     }
 }

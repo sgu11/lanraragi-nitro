@@ -342,7 +342,7 @@ paths:
                         <link rel="http://opds-spec.org/acquisition" href="/api/archives/0a053b3a3960e85c331da2905513a18fa1375d99/download" title="Download/Read"
                             type="application/x-cbr" />
                         <link rel="http://vaemendis.net/opds-pse/stream" type="image/jpeg"
-                            href="/api/opds/0a053b3a3960e85c331da2905513a18fa1375d99/pse?page=%7BpageNumber%7D" pse:count="33"
+                            href="/api/opds/0a053b3a3960e85c331da2905513a18fa1375d99/pse?page={pageNumber}" pse:count="33"
 
                             />
                         <link type="text/html" rel="alternate" title="Open in LANraragi" href="/reader?id=0a053b3a3960e85c331da2905513a18fa1375d99" />
@@ -1523,6 +1523,27 @@ paths:
                   type: string
                   description: SHA1 checksum of the archive for in-transit validation.
                   pattern: ^[a-fA-F0-9]{40}$
+                upload_operation_id:
+                  type: string
+                  description: Optional v4 UUID paired with archive_sha256 and archive_validation v1.
+                archive_sha256:
+                  type: string
+                  description: Lowercase SHA-256 of the entire ZIP for this upload operation.
+                archive_validation:
+                  type: string
+                  maxLength: 2000000
+                  description: >-
+                    Optional JSON object {version:1,expected_pagecount:N,pages:[{path,size,sha256}]}.
+                    Query /api/info upload_validation_versions before using it. Version 1 validates
+                    a classic single-disk ZIP/CBZ before publication, including every entry CRC,
+                    exact image paths/sizes/SHA256 and complete raster decoding. Existing archives
+                    are never replaced in this mode, even when replacement is enabled.
+                    Paths are exact relative UTF-8 slash paths; SHA256 is lowercase. The receipt
+                    digest is SHA256 of ASCII lrr-upload-manifest-v1 plus LF, decimal pagecount
+                    plus LF, then pages sorted by UTF-8 path bytes: lowercase path-byte hex,
+                    TAB, decimal size, TAB, lowercase SHA256, LF. No BOM or CR is used.
+                    Limits: 10000 entries, 2GB compressed and uncompressed total, 50MB and
+                    24000000 decoded pixels per image, 120 seconds. ZIP64 is unsupported.
                 category_id:
                   description: Category ID you'd want the archive to be added to.
                   $ref: '#/components/schemas/CategoryId'
@@ -1561,6 +1582,11 @@ paths:
                   id:
                     $ref: '#/components/schemas/ArchiveId'
                     description: ID of the uploaded archive
+                  pagecount:
+                    type: integer
+                    description: Validated image count, present for opt-in uploads only.
+                  validation:
+                    $ref: '#/components/schemas/UploadValidationReceipt'
         '400':
           description: Bad request
           content:
@@ -1568,7 +1594,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/OperationResponse'
         '409':
-          description: Duplicate archive
+          description: >-
+            Archive conflict. Only opt-in code exact_duplicate carries a passed receipt:
+            the incoming ZIP was validated and the existing container's entire bytes matched
+            under the archive lock. No existing metadata or file is changed. Receipt pagecount
+            describes verified container contents, not an editable metadata field. Other conflicts
+            (upload_operation_conflict, filename_conflict or archive_conflict) carry no passed receipt. Legacy 409 has no such guarantee.
           content:
             application/json:
               schema:
@@ -1577,7 +1608,6 @@ paths:
                   - operation
                   - success
                   - error
-                  - id
                 properties:
                   operation:
                     type: string
@@ -1595,6 +1625,13 @@ paths:
                   id:
                     $ref: '#/components/schemas/ArchiveId'
                     description: ID of the existing archive
+                  code:
+                    type: string
+                    enum: [exact_duplicate, filename_conflict, archive_conflict, archive_busy, upload_operation_conflict]
+                  pagecount:
+                    type: integer
+                  validation:
+                    $ref: '#/components/schemas/UploadValidationReceipt'
                 example:
                   operation: upload
                   error: This file already exists in the Library. Enable replace duplicated archive in config to replace old ones.
@@ -1613,7 +1650,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/OperationResponse'
         '422':
-          description: Unprocessable Entity
+          description: >-
+            Opt-in validation failed before publication. code identifies validation_invalid,
+            unsupported_validation_version, unsupported_container, validation_limit_exceeded,
+            archive_invalid, image_invalid, archive_sha256_mismatch or manifest_mismatch. Existing archives are preserved.
           content:
             application/json:
               schema:
@@ -1625,11 +1665,89 @@ paths:
               schema:
                 $ref: '#/components/schemas/OperationResponse'
         '500':
-          description: Internal Server Error
+          description: Internal server error; opt-in upload_commit_failed carries no passed receipt.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/OperationResponse'
+        '503':
+          description: >-
+            Retryable upload failure. code archive_busy indicates lock/identity contention;
+            validation_unavailable indicates the validation worker could not complete.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationResponse'
+  /archives/upload/operations/{operation_id}:
+    get:
+      security:
+        - api_key: []
+      operationId: getUploadOperationStatus
+      x-mojo-to: api-archive#upload_operation_status
+      summary: Read a validated upload operation by UUID
+      description: >-
+        Read-only historical receipt. Use an API credential or logged-in session.
+        On passwordless instances only, the operation UUID plus its matching full ZIP digest
+        header grants access to this one result. Missing or incorrect matches both return typed 404.
+      tags:
+        - archives
+      parameters:
+        - in: header
+          name: X-LRR-Upload-Archive-SHA256
+          required: false
+          schema:
+            type: string
+          description: Passwordless operation-scoped credential, exactly 64 lowercase hex characters.
+        - in: path
+          name: operation_id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Pending operation or historical committed result with current file status.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [archive_sha256]
+                oneOf:
+                  - required: [state]
+                    properties:
+                      state: {enum: [pending]}
+                  - required: [state, id, pagecount, validation, current]
+                    properties:
+                      state: {enum: [committed]}
+                properties:
+                  state:
+                    type: string
+                    enum: [pending, committed]
+                  archive_sha256:
+                    type: string
+                    pattern: '^[0-9a-f]{64}$'
+                  id:
+                    $ref: '#/components/schemas/ArchiveId'
+                  pagecount:
+                    type: integer
+                  validation:
+                    $ref: '#/components/schemas/UploadValidationReceipt'
+                  current:
+                    type: boolean
+                  duplicate:
+                    type: boolean
+        '401':
+          description: Authentication required.
+        '404':
+          description: Unknown operation or definitively rejected upload.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                properties:
+                  code:
+                    type: string
+                    enum: [upload_operation_not_found]
   /archives/{id}:
     get:
       security: []
@@ -1667,7 +1785,9 @@ paths:
       x-mojo-to: api-archive#delete_archive
       summary: 🔑 Delete archive
       description: |-
-        Delete both the archive metadata and the file stored on the server.
+        Delete the currently selected archive file. If another mapped copy
+        survives, retain the archive metadata and reading state and select
+        that file instead. Remove metadata only when no mapped file remains.
         Cover-review clients send cover_pair and cover_generation together to
         reject deletion when the displayed candidate has changed.
         🙏 Please ask your user for confirmation before invoking this endpoint.
@@ -2250,6 +2370,17 @@ paths:
                   job:
                     type: integer
                     description: ID of the background extract job
+                  progress:
+                    type: integer
+                    description: Current server progress after any cached-page repair.
+                  page_mapping:
+                    type: object
+                    description: Historical page numbers mapped to repaired page numbers.
+                    additionalProperties:
+                      type: integer
+                  page_mapping_version:
+                    type: string
+                    description: Apply this historical mapping once to browser-local progress.
                   pages:
                     type: array
                     items:
@@ -2347,6 +2478,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OperationResponse'
+        '404':
+          description: Archive no longer exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationResponse'
+        '423':
+          description: A thumbnail job is being registered. Retry after one second.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationResponse'
+        '503':
+          description: Thumbnail job could not be queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationResponse'
   /archives/{id}/page:
     get:
       security: []
@@ -2379,6 +2528,22 @@ paths:
             type: string
             enum:
               - border
+        - name: size
+          in: query
+          description: Optional display-width bucket in pixels. Original files are preserved; animations remain unchanged.
+          schema:
+            type: integer
+            enum: [1280, 1920, 2560, 3200, 4096]
+        - name: original
+          in: query
+          description: Bypass configured resizing for an original-resolution page.
+          schema:
+            type: boolean
+        - name: v
+          in: query
+          description: Reader content and configuration revision for browser cache separation.
+          schema:
+            type: string
       responses:
         '200':
           description: Archive page
@@ -4263,8 +4428,8 @@ paths:
         - api_key: []
       operationId: addToCategory
       x-mojo-to: api-category#add_to_category
-      summary: 🔑 Add an Archive to a Category
-      description: Adds the specified Archive ID (see Archive API) to the given Category.
+      summary: 🔑 Add an Archive or Tankoubon to a Category
+      description: Adds the specified Archive or Tankoubon to the given Category.
       tags:
         - categories
       parameters:
@@ -4278,7 +4443,9 @@ paths:
           in: path
           required: true
           schema:
-            $ref: '#/components/schemas/ArchiveId'
+            oneOf:
+              - $ref: '#/components/schemas/ArchiveId'
+              - $ref: '#/components/schemas/TankoubonId'
       responses:
         '200':
           description: Result
@@ -4297,8 +4464,8 @@ paths:
         - api_key: []
       operationId: removeFromCategory
       x-mojo-to: api-category#remove_from_category
-      summary: 🔑 Remove an Archive from a Category
-      description: Remove an Archive ID from a Category.
+      summary: 🔑 Remove an Archive or Tankoubon from a Category
+      description: Removes the specified Archive or Tankoubon from the Category.
       tags:
         - categories
       parameters:
@@ -4309,11 +4476,13 @@ paths:
           schema:
             $ref: '#/components/schemas/CategoryId'
         - name: archive
-          description: Archive ID to remove.
+          description: Archive or Tankoubon ID to remove.
           in: path
           required: true
           schema:
-            $ref: '#/components/schemas/ArchiveId'
+            oneOf:
+              - $ref: '#/components/schemas/ArchiveId'
+              - $ref: '#/components/schemas/TankoubonId'
       responses:
         '200':
           description: Result
@@ -4653,6 +4822,40 @@ paths:
                   filtered:
                     type: integer
                     description: The amount of archives in the current page.
+        '400':
+          description: Error response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationResponse'
+  /tankoubons/{id}/tags:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: ID of the Tankoubon desired
+        schema:
+          $ref: '#/components/schemas/TankoubonId'
+    get:
+      security: []
+      operationId: getTankoubonTags
+      x-mojo-to: api-tankoubon#get_tankoubon_tags
+      summary: Get all tags for a Tankoubon
+      description: >-
+         Get the whole list of tags for a Tankoubon (Its own + the ones from included Archives).
+      tags:
+        - tankoubons
+      responses:
+        '200':
+          description: Tankoubon
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tags:
+                    type: string
+                    description: The full list of tags for a Tankoubon.
         '400':
           description: Error response
           content:
@@ -5389,6 +5592,20 @@ components:
       in: header
       description: 'Use Authorization: Bearer <base64(api_key)>'
   schemas:
+    UploadValidationReceipt:
+      type: object
+      required: [version, status, manifest_sha256]
+      description: Request-time evidence only; subsequent user edits or deletion do not trigger restoration.
+      properties:
+        version:
+          type: integer
+          enum: [1]
+        status:
+          type: string
+          enum: [passed]
+        manifest_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
     ServerInfo:
       type: object
       description: Server info payload emitted by /api/info. Older server versions used integers instead of booleans here.
@@ -5408,6 +5625,16 @@ components:
         version_desc:
           type: string
           description: Version description
+        upload_operation_status_versions:
+          type: array
+          items:
+            type: integer
+          description: Supported versions of the optional authenticated upload operation status protocol.
+        upload_validation_versions:
+          type: array
+          items:
+            type: integer
+          description: Supported optional archive_validation request versions; this fork advertises [1].
         has_password:
           type: boolean
           description: Whether the instance is password-protected
@@ -5672,6 +5899,13 @@ components:
         - lastreadtime
         - size
       properties:
+        upload_validation:
+          allOf:
+            - $ref: '#/components/schemas/UploadValidationReceipt'
+          description: >-
+            Receipt persisted by a new opt-in upload. Present only while the current file
+            matches its stored filesystem stamp. Omitted after file edits, moves, deletion,
+            or legacy replacement. Exact duplicate requests never rewrite existing metadata.
         arcid:
           type: string
           description: Unique identifier for the archive (40-char SHA1) or tankoubon (15-char TANK_* ID)
@@ -5940,6 +6174,9 @@ components:
         id:
           type: string
           description: ID of the stamp
+        page:
+          type: integer
+          description: Optional corrected page number; stamp IDs remain stable after page-list repair.
         position:
           type: string
           description: Position of the stamp in the page in normalized coordinates (0-100)

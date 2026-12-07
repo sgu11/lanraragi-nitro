@@ -7,7 +7,7 @@ use utf8;
 use feature qw(signatures);
 no warnings 'experimental::signatures';
 
-use Digest::SHA qw(sha256_hex);
+use Digest::SHA qw(sha1_hex sha256_hex);
 use Mojo::JSON  qw(decode_json);
 use Encode;
 use File::Basename;
@@ -24,13 +24,14 @@ use LANraragi::Utils::Archive qw(get_filelist);
 use LANraragi::Utils::Logging qw(get_logger);
 use LANraragi::Utils::Path    qw(create_path open_path_or_die date_modified get_archive_path);
 use LANraragi::Utils::PageCache qw(clear_by_id);
+use LANraragi::Utils::RedisScript qw(evalsha_cached);
 
 use LANraragi::Model::Config;
 
 # Functions for interacting with the DB Model.
 use Exporter 'import';
 our @EXPORT_OK = qw(
-  invalidate_cache compute_id change_archive_id set_tags set_title set_summary set_isnew get_computed_tagrules save_computed_tagrules get_tankoubons_by_file update_indexes
+  invalidate_cache compute_id resolve_archive_id change_archive_id set_tags set_title set_summary set_isnew get_computed_tagrules save_computed_tagrules get_tankoubons_by_file update_indexes
   get_archive get_archive_json get_archive_json_multi get_tags get_arcsize add_arcsize add_pagecount add_timestamp_tag add_archive_to_redis
   redis_decode redis_encode
   all_archive_ids all_category_ids all_tank_ids
@@ -73,7 +74,7 @@ sub all_tank_ids ($redis) {
 
 # Creates a DB entry for a file path with the given ID.
 # This function doesn't actually require the file to exist at its given location.
-sub add_archive_to_redis ( $id, $file, $redis, $redis_search ) {
+sub add_archive_to_redis ( $id, $file, $redis, $redis_search, $ignoredfiles_override = undef ) {
 
     my $logger = get_logger( "Archive", "lanraragi" );
     my ( $name, $path, $suffix ) = fileparse( $file, qr/\.[^.]*/ );
@@ -86,6 +87,12 @@ sub add_archive_to_redis ( $id, $file, $redis, $redis_search ) {
     $redis->hset( $id, "name",    LANraragi::Utils::Redis::redis_encode($name) );
     $redis->hset( $id, "tags",    "" );
     $redis->hset( $id, "summary", "" );
+
+    # Page-indexed progress, TOC entries and stamps must keep their meaning
+    # when the global rule changes or the archive's page list is rescanned.
+    my $ignoredfiles = defined($ignoredfiles_override)
+        ? $ignoredfiles_override : LANraragi::Model::Config->get_ignoredfiles;
+    $redis->hset( $id, "pagefiles_ignore_pattern", LANraragi::Utils::Redis::redis_encode($ignoredfiles) );
 
     if ( defined($file) && -e $file ) {
         $redis->hset( $id, "arcsize", -s $file );
@@ -123,9 +130,24 @@ sub change_archive_id ( $old_id, $new_id ) {
 
     $logger->debug("Changing ID $old_id to $new_id");
 
-    if ( $redis->exists($old_id) ) {
-        $redis->rename( $old_id, $new_id );
-    }
+    my $renamed = evalsha_cached($redis, 'rename_archive_and_stamps', <<'LUA', $old_id, $new_id);
+local previous, current = unpack(ARGV)
+if redis.call('EXISTS', previous) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', previous) == 1
+    or redis.call('SISMEMBER', 'LRR_DELETING', current) == 1 then return 0 end
+redis.call('RENAME', previous, current)
+local raw = redis.call('HGET', current, 'stamps') or '[]'
+local ok, stamps = pcall(cjson.decode, raw)
+if ok and string.match(raw, '^%s*%[') then
+    for _, key in ipairs(stamps) do
+        if type(key) == 'string' and string.match(key, '^STAMPS_%d+_%d+$')
+            and redis.call('HGET', key, 'archive_id') == previous then
+            redis.call('HSET', key, 'archive_id', current)
+        end
+    end
+end
+return 1
+LUA
+    die "Archive identity changed during rename. Retry the operation.\n" unless $renamed;
 
     # Move membership in the maintained-IDs set along with the rename.
     $redis->srem( "LRR_ALL_ARCHIVES", $old_id );
@@ -303,9 +325,10 @@ sub get_archive_json_multi (@ids) {
 }
 
 sub get_tags ($id) {
-    my %archive_info = get_archive($id);
-    return "" if ( !%archive_info );
-    return $archive_info{tags};
+    my $redis = LANraragi::Model::Config->get_redis;
+    my $tags  = $redis->hget( $id, "tags" );
+    $redis->quit();
+    return $tags // "";
 }
 
 # Internal function for building an archive JSON.
@@ -470,12 +493,22 @@ sub clean_database {
     my $deleted_arcs  = 0;
     my $unlinked_arcs = 0;
 
+    # Batch-fetch file paths in bounded pipelines instead of 2N serial round trips.
+    my %cached_files;
+    my $batch_size = 256;
+    for ( my $i = 0; $i < @keys; $i += $batch_size ) {
+        my $end = $i + $batch_size - 1;
+        $end    = $#keys if $end > $#keys;
+        for my $id ( @keys[ $i .. $end ] ) {
+            $redis->hget( $id, "file", sub { $cached_files{$id} = [ $_[0], $_[1] ] } );
+        }
+        $redis->wait_all_responses;
+    }
+
     foreach my $id (@keys) {
+        my ( $raw_file, $err ) = @{ $cached_files{$id} || [] };
 
-        # Existence test only — EXISTS is O(1) and transfers no hash values.
-        eval { $redis->exists($id); };
-
-        if ($@) {
+        if ( defined $err ) {
             _load_archive_model();
             LANraragi::Model::Archive::delete_archive($id);
             $deleted_arcs++;
@@ -483,8 +516,8 @@ sub clean_database {
         }
 
         # Check if the linked file exists
-        my $file = get_archive_path( $redis, $id );
-        unless ( -e $file ) {
+        my $file = defined $raw_file ? create_path($raw_file) : "";
+        unless ( defined $file && $file ne "" && -e $file ) {
             _load_archive_model();
             LANraragi::Model::Archive::delete_archive($id);
             $deleted_arcs++;
@@ -701,6 +734,55 @@ sub update_indexes ( $id, $oldtags, $newtags ) {
 
 # This function is used for all ID computation in LRR.
 # Takes the path to the file as an argument.
+# Keep the prefix ID as the compatibility identifier for existing archives.
+sub resolve_archive_id ( $file, $prefix_id, $redis, $mapped_id = undef, $separate_copy = 0 ) {
+    if ( defined $mapped_id && $redis->exists($mapped_id) ) {
+        my $mapped_path = get_archive_path($redis, $mapped_id);
+        return $mapped_id if defined $mapped_path && "$mapped_path" eq "$file";
+    }
+    my $canonical = $redis->exists($prefix_id) ? get_archive_path($redis, $prefix_id) : undef;
+    return $prefix_id if defined $canonical && "$canonical" eq "$file";
+    if ( !defined $canonical ) {
+        my $config = LANraragi::Model::Config->get_redis_config;
+        my $split = $config->sismember('LRR_SPLIT_PREFIXES', $prefix_id);
+        $config->quit;
+        return $prefix_id unless $split;
+    }
+    my $digest = sub ($path) {
+        open_path_or_die( my $handle, '<:raw', $path );
+        my $sha = Digest::SHA->new(256);
+        $sha->addfile($handle);
+        close $handle;
+        return $sha->hexdigest;
+    };
+    my $full_hash = $digest->($file);
+    my $variant_id = sha1_hex("lrr-content:$prefix_id:$full_hash");
+    my $copy_id = sub ($content_id) {
+        my $relative = "$file";
+        my $root = LANraragi::Model::Config->get_userdir;
+        $relative =~ s/^\Q$root\E[\\\/]?//;
+        $relative = encode_utf8($relative) if utf8::is_utf8($relative);
+        return sha1_hex("lrr-copy:$content_id:$relative");
+    };
+    if ( defined $canonical && -f $canonical ) {
+        return $separate_copy ? $copy_id->($prefix_id) : $prefix_id
+            if $digest->($canonical) eq $full_hash;
+    }
+    # A previously separated variant keeps its ID even after the original is
+    # deleted. Confirm its bytes instead of treating a prefix match as proof.
+    if ( $redis->exists($variant_id) ) {
+        my $variant = get_archive_path($redis, $variant_id);
+        if ( defined $variant && -f $variant ) {
+            die "Full-content identity changed; rescan the archive before uploading.\n"
+                unless $digest->($variant) eq $full_hash;
+            return $separate_copy && "$variant" ne "$file" ? $copy_id->($variant_id) : $variant_id;
+        }
+        return $variant_id;
+    }
+    return $variant_id if defined $canonical && -f $canonical;
+    return $prefix_id;
+}
+
 sub compute_id ($file) {
 
     #Read the first 512 KBs only (allows for faster disk speeds )
@@ -767,7 +849,10 @@ sub get_computed_tagrules {
         @tagrules = unflat_tagrules( \@decoded_rules );
     } else {
         @tagrules = tags_rules_to_array( restore_CRLF( LANraragi::Model::Config->get_tagrules ) );
-        $redis->lpush( "LRR_TAGRULES", reverse flat(@tagrules) ) if (@tagrules);
+        if (@tagrules) {
+            my @encoded_flat = map { LANraragi::Utils::Redis::redis_encode($_) } reverse flat(@tagrules);
+            $redis->lpush( "LRR_TAGRULES", @encoded_flat );
+        }
     }
 
     $redis->quit();

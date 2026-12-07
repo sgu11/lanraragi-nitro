@@ -2,14 +2,15 @@
  * Scripting for the Upload page
 */
 
-import * as LRR from "./mod/common.js";
-import * as Server from "./mod/server.js";
+import * as LRR from "lrr-common";
+import * as Server from "lrr-server";
 import I18N from "i18n";
 
 let processingArchives = 0;
 let completedArchives = 0;
 let failedArchives = 0;
 let totalUploads = 0;
+let duplicateArchives = 0;
 
 // Set up jqueryfileupload.
 export function initializeAll() {
@@ -43,6 +44,11 @@ export function initializeAll() {
             $("#files").append(result);
 
             totalUploads += 1;
+            if (data.result.success === 0) {
+                failedArchives += 1;
+                updateUploadCounters();
+                return;
+            }
             processingArchives += 1;
             updateUploadCounters();
 
@@ -56,7 +62,7 @@ export function initializeAll() {
         },
 
         fail(e, data) {
-            const result = `<tr><td>${LRR.encodeHTML(data.result.name)}</td>
+            const result = `<tr><td>${LRR.encodeHTML(data.files?.[0]?.name || "")}</td>
                               <td><i class="fa fa-exclamation-circle" style="margin-left:20px; margin-right: 10px; color: red"></i>${LRR.encodeHTML(data.errorThrown)}</td>
                           </tr>`;
             $("#progress .bar").css("width", "0%");
@@ -79,15 +85,17 @@ export function initializeAll() {
 function updateUploadCounters() {
     $("#progressCount").html(`🤔 ${I18N.UploadResume1} : ${processingArchives} 🙌 ${I18N.UploadResume2} : ${completedArchives} 👹 ${I18N.UploadResume3} : ${failedArchives}`);
 
+    if (duplicateArchives) $("#progressCount").append(document.createTextNode(` · ${I18N.UploadAlreadyPresent} : ${duplicateArchives}`));
+
     let icon;
-    if (completedArchives === totalUploads) {
+    if (completedArchives + duplicateArchives === totalUploads) {
         icon = "fas fa-check-circle";
     } else if (failedArchives > 0) {
         icon = "fas fa-exclamation-circle";
     } else {
         icon = "fa fa-spinner fa-spin";
     }
-    $("#progressTotal").html(`<i class="${icon}"></i> ${I18N.UploadTotal}:${completedArchives + failedArchives}/${totalUploads}`);
+    $("#progressTotal").html(`<i class="${icon}"></i> ${I18N.UploadTotal}:${completedArchives + duplicateArchives + failedArchives}/${totalUploads}`);
 
     // At the end of the upload job, dump the search cache!
     if (processingArchives === 0) { Server.invalidateCache(); }
@@ -98,16 +106,22 @@ function updateUploadCounters() {
 function handleCompletedUpload(jobID, d) {
     $(`#${jobID}-name`).text(d.result.title);
 
-    if (d.result.id) {
+    if (d.result.success && d.result.id) {
         $(`#${jobID}-name`).attr("href", new LRR.ApiURL(`/reader?id=${d.result.id}`));
         $(`#${jobID}-link`).attr("href", new LRR.ApiURL(`/edit?id=${d.result.id}`));
-        $(`#${jobID}-link`).attr("target", "_blank");
+        $(`#${jobID}-link`).attr("target", "_blank").attr("rel", "noopener noreferrer");
     }
 
     if (d.result.success) {
         $(`#${jobID}-link`).html(`${I18N.ClickToEdit}<br>(${LRR.encodeHTML(d.result.message)})`);
         $(`#${jobID}-icon`).attr("class", "fa fa-check-circle");
         completedArchives += 1;
+    } else if (d.result.existing_archive && /^[0-9a-f]{40}$/i.test(d.result.id)) {
+        const readerURL = new LRR.ApiURL(`/reader?id=${d.result.id}`);
+        $(`#${jobID}-name, #${jobID}-link`).attr("href", readerURL);
+        $(`#${jobID}-link`).text(I18N.UploadOpenExisting);
+        $(`#${jobID}-icon`).attr("class", "fa fa-check-circle");
+        duplicateArchives += 1;
     } else {
         $(`#${jobID}-link`).html(`${I18N.UploadError}<br>(${LRR.encodeHTML(d.result.message)})`);
         $(`#${jobID}-icon`).attr("class", "fa fa-exclamation-circle");
@@ -132,7 +146,8 @@ function downloadUrl() {
     const categoryID = document.getElementById("category").value;
 
     // One fetch job per non-empty line of the form
-    $("#urlForm").val().split(/\r|\n/).forEach((url) => {
+    $("#urlForm").val().split(/\r|\n/).forEach((rawUrl) => {
+        const url = rawUrl.trim();
         if (url === "") return;
 
         const formData = new FormData();
@@ -146,7 +161,13 @@ function downloadUrl() {
             method: "POST",
             body: formData,
         })
-            .then((response) => response.json())
+            .then(async (response) => {
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                    return { success: 0, error: data.error || `HTTP ${response.status}` };
+                }
+                return data;
+            })
             .then((data) => {
                 if (data.success) {
                     const result = `<tr><td style="max-width:200px; overflow:hidden; text-overflow:ellipsis;">

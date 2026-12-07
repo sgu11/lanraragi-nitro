@@ -8,6 +8,8 @@ use warnings;
 use utf8;
 
 use Redis;
+use Digest::SHA qw(sha256_hex);
+use Storable qw(nfreeze);
 use File::Basename;
 use File::Path qw(remove_tree make_path);
 use File::Find qw(find);
@@ -16,6 +18,7 @@ use Mojo::JSON qw(encode_json);
 use Data::Dumper;
 use URI::Escape;
 
+use LANraragi::Utils::PageCache qw(get_generation);
 use LANraragi::Utils::Generic qw(is_image);
 use LANraragi::Utils::Logging qw(get_logger);
 use LANraragi::Utils::Archive qw(get_filelist);
@@ -28,7 +31,11 @@ our $resampler = get_resizer();
 # resize_image(image,quality, size_threshold)
 # Convert an image to a cheaper on bandwidth format.
 # This will no-op if no resizer is available.
-sub resize_image ( $content, $quality, $threshold ) {
+sub resize_image ( $content, $quality, $threshold, $size = 0 ) {
+    if ($size) {
+        my $resized = $resampler->resize_display($content, $quality, $size);
+        return defined($resized) ? $resized : $content;
+    }
 
     #Is the file size higher than the threshold?
     if ( ( ( length($content) / 1024 * 10 ) / 10 ) > $threshold ) {
@@ -42,6 +49,11 @@ sub resize_image ( $content, $quality, $threshold ) {
 
 # build_reader_JSON(mojo, id, forceReload)
 # Opens the archive specified by its ID, and returns a json containing the page names.
+sub page_revision ($id) {
+    return 'p2-' . get_generation($id) . '-' . LANraragi::Model::Config->enable_resize
+        . '-' . LANraragi::Model::Config->get_threshold . '-' . LANraragi::Model::Config->get_readquality;
+}
+
 sub build_reader_JSON ( $self, $id, $force ) {
 
     # Get the path from Redis.
@@ -56,6 +68,7 @@ sub build_reader_JSON ( $self, $id, $force ) {
 
     # Build a browser-compliant filepath array from @images
     my @images_browser;
+    my $revision = uri_escape(page_revision($id));
 
     foreach my $imgpath (@images) {
 
@@ -72,14 +85,19 @@ sub build_reader_JSON ( $self, $id, $force ) {
         $imgpath =~ s!%2F!/!g;
 
         # Bundle this path into an API call which will be used by the browser
-        push @images_browser, $self->url_for("/api/archives/$id/page?path=$imgpath")->path_query;
+        push @images_browser, $self->url_for("/api/archives/$id/page?path=$imgpath&v=$revision")->path_query;
     }
 
     # Update pagecount and sizes
     $redis->hset( $id, "pagecount", scalar @images );
+    my $mapping = $redis->hget($id, 'pagefiles_mapping');
+    my $mapping_version = $redis->hget($id, 'pagefiles_mapping_version');
+    $mapping = undef unless defined($mapping_version) && $mapping_version eq sha256_hex(nfreeze(\@images));
+    my $progress = $redis->hget($id, 'progress');
     $redis->quit();
+    return { pages => \@images_browser, progress => 0 + ($progress // 0),
+        (defined($mapping) ? (page_mapping => Mojo::JSON::decode_json($mapping), page_mapping_version => $mapping_version) : ()) };
 
-    return { pages => \@images_browser, };
 }
 
 1;

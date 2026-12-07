@@ -11,7 +11,6 @@ export let dataTable = {};
 let originalTitle = document.title;
 let isComingFromPopstate = false;
 export let currentSearch = "";
-let pendingThumbnailCards = [];
 
 /**
  * Initialize DataTables.
@@ -110,18 +109,40 @@ export function initializeAll() {
         lengthChange: false,
         pageLength: Index.pageSize,
         order: [[DEFAULT_INDEX_SORT_COLUMN, DEFAULT_INDEX_SORT_DIRECTION]],
-        dom: `<"top"ip>rt<"clear">`,
+        dom: `<"top"ip>rt<"bottom"p><"clear">`,
         language: {
             info: I18N.IndexPageCount,
             infoEmpty: `<h1><br/><i class="fas fa-4x fa-sad-cry"></i><br/><br/>
                         ${I18N.IndexNoArcsFound(new LRR.ApiURL("/upload"))}</h1><br/>`,
             processing: `<div id="progress" class="indeterminate"><div class="bar-container"><div class="bar" style="width: 80%;"></div></div></div>`,
         },
-        preDrawCallback: initializeThumbView, // callbacks for thumbnail view
+        infoCallback: (_settings, _start, _end, total, filtered, message) => {
+            if (filtered || !total) return message;
+            return I18N.IndexNoMatches;
+        },
         drawCallback: drawCallback,
         createdRow: createdRow,
         columns,
     });
+
+    // A reader can delete an archive in another tab or while this page is in
+    // the browser's back-forward cache. Keep the current search and page.
+    let lastLibraryChange;
+    try { lastLibraryChange = localStorage.getItem(LRR.libraryChangeKey); } catch { lastLibraryChange = null; }
+    const refreshChangedLibrary = () => {
+        let change;
+        try { change = localStorage.getItem(LRR.libraryChangeKey); } catch { return; }
+        if (change === lastLibraryChange) return;
+        lastLibraryChange = change;
+        LRR.clearArchiveDataCache();
+        Index.markCarouselDirty();
+        Index.updateCarousel();
+        reloadAfterArchiveMutation();
+    };
+    window.addEventListener("storage", (event) => {
+        if (event.key === LRR.libraryChangeKey) refreshChangedLibrary();
+    });
+    window.addEventListener("pageshow", refreshChangedLibrary);
 
     // DataTables ignores a nested draw while its deferred constructor draw is
     // still unwinding. Apply URL state after this call stack, when the next
@@ -170,6 +191,19 @@ export function doSearch(page) {
 
 // #region Compact View
 
+const columnNamespaceRegexCache = new Map();
+
+function getNamespaceRegex(namespace) {
+    let regex = columnNamespaceRegexCache.get(namespace);
+    if (!regex) {
+        const escaped = String(namespace).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        regex = new RegExp(`${escaped}:([^,]+)`, "g");
+        columnNamespaceRegexCache.set(namespace, regex);
+    }
+    regex.lastIndex = 0;
+    return regex;
+}
+
 /**
  * Generic function for rendering namespace columns.
  * @param {*} namespace The tag namespace to render
@@ -180,21 +214,23 @@ export function doSearch(page) {
 export function renderColumn(namespace, type, data) {
     if (type === "display") {
         if (data === "") return "";
-        const regex = new RegExp(`${namespace}:([^,]+)`, "g"); // catch all values associated to the given namespace
+        const regex = getNamespaceRegex(namespace); // catch all values associated to the given namespace
         const matches = [...data.matchAll(regex)];
 
         if (matches != null) {
             let tagLinks = "";
             matches.forEach((match) => {
-                let tagText = match[1];
+                const rawTagValue = match[1];
+                let tagText = rawTagValue;
                 // If namespace is a date, consider the contents are a UNIX timestamp
                 if (namespace === "date_added" || namespace === "timestamp") {
-                    tagText = LRR.convertTimestamp(tagText);
+                    tagText = LRR.convertTimestamp(rawTagValue);
                 } else if (namespace !== "source") {
                     // Don't capitalize URLs to avoid breaking the hotlink
                     tagText = tagText.replace(/\b./g, (m) => m.toUpperCase());
                 }
-                const tagUrl = `${LRR.getTagSearchURL(namespace, tagText)}`;
+                const searchValue = (namespace === "date_added" || namespace === "timestamp") ? rawTagValue : tagText;
+                const tagUrl = `${LRR.getTagSearchURL(namespace, searchValue)}`;
                 tagLinks += `<a style="cursor:pointer" href="${LRR.encodeHTML(tagUrl)}">${LRR.encodeHTML(tagText)}</a>, `;
             });
 
@@ -221,8 +257,8 @@ export function renderTitle(data, type) {
         // For compact mode, the thumbnail API call enforces no_fallback=true in order to queue Minion jobs for missing thumbnails.
         // (Since compact mode is the "base", it's always loaded first even if you're in table mode)
         const thumbSrc = data.arcid.startsWith("TANK_")
-            ? new LRR.ApiURL(`/api/tankoubons/${data.arcid}/thumbnail?no_fallback=true`)
-            : new LRR.ApiURL(`/api/archives/${data.arcid}/thumbnail?no_fallback=true`);
+            ? new LRR.ApiURL(`/api/tankoubons/${data.arcid}/thumbnail?no_fallback=true&thumbv=2`)
+            : new LRR.ApiURL(`/api/archives/${data.arcid}/thumbnail?no_fallback=true&thumbv=2`);
 
         return `${LRR.buildStatusDiv(data)}${LRR.buildPageCountDiv(data)}${bookmarkIcon}
                 <a id="${data.arcid}"
@@ -260,36 +296,6 @@ export function renderTags(data, type) {
 // #endregion
 
 // #region Thumbnail View
-// Functions executed on DataTables draw callbacks to build the thumbnail view if it's enabled:
-
-/**
- * Inits the div that contains the thumbnails
- */
-export function initializeThumbView() {
-    pendingThumbnailCards = [];
-
-    // we only do all this thingamajang if thumbnail view is enabled
-    if (localStorage.indexViewMode === "1") {
-        // Create a thumbs container if it doesn't exist. put it in the dataTables_scrollbody div
-        if ($("#thumbs_container").length < 1) $(".datatables").after("<div id='thumbs_container'></div>");
-
-        // clear out the thumbs container; cards are swapped in once per draw.
-        $("#thumbs_container").html("");
-
-        $(".list").hide();
-    } else {
-        // Destroy the thumb container, make the table visible again and ensure autowidth is correct
-        $("#thumbs_container").remove();
-        $(".list").show();
-
-        // Nuke style of table
-        // Datatables' auto-width gets a bit lost when coming back from thumb view.
-        $(".datatables").attr("style", "");
-
-        dataTable.columns?.adjust();
-    }
-}
-
 /**
  * Modifications when a row is created
  * @param {HTMLElement} row matching DataTables row
@@ -298,13 +304,8 @@ export function initializeThumbView() {
  * @param {Node[]} cells cells for the column
  */
 export function createdRow(row, data, _dataIndex, _cells) {
-    // Update row with id and context-menu class
     row.id = data.arcid || data.id;
     row.classList.add("context-menu");
-    // Builds a id1 class div to jam in the thumb container for the given archive data
-    if (localStorage.indexViewMode === "1") {
-        pendingThumbnailCards.push(LRR.buildThumbnailDiv(data));
-    }
 }
 
 // #endregion
@@ -323,7 +324,7 @@ export function drawCallback() {
 
     if (typeof (dataTable) !== "undefined") {
         Perf.measure("index.draw", () => {
-            flushThumbnailCards();
+            renderLibraryView();
 
             const pageInfo = dataTable.page.info();
             if (pageInfo.pages === 0) {
@@ -385,17 +386,23 @@ export function drawCallback() {
     }
 }
 
-function flushThumbnailCards() {
-    if (localStorage.indexViewMode !== "1") return;
-
-    if (pendingThumbnailCards.length === 0) {
-        dataTable.rows({ page: "current" }).data().each((data) => {
-            pendingThumbnailCards.push(LRR.buildThumbnailDiv(data));
-        });
+function renderLibraryView() {
+    if (localStorage.indexViewMode !== "1") {
+        $("#thumbs_container").remove();
+        $(".list").show();
+        // Recalculate widths after the compact table becomes visible again.
+        $(".datatables").attr("style", "");
+        dataTable.columns.adjust();
+        return;
     }
 
-    $("#thumbs_container").html(pendingThumbnailCards.join(""));
-    pendingThumbnailCards = [];
+    // DataTables calls preDraw before sending the request. Replace the grid
+    // only here, when a response has been accepted for display.
+    const cards = dataTable.rows({ page: "current" }).data().toArray()
+        .map((archive) => LRR.buildThumbnailDiv(archive));
+    if (!$("#thumbs_container").length) $(".datatables").after("<div id='thumbs_container'></div>");
+    $(".list").hide();
+    $("#thumbs_container").html(cards.join(""));
 }
 
 export function getVisibleArchiveIds() {
@@ -498,19 +505,19 @@ export function buildImageTooltip(target) {
     if (target.innerHTML === "") return;
 
     const content = $(target).next("div").clone().attr("style", "height:300px;")[0];
-    $(content).find(".lazy-tooltip-thumbnail").each((_, image) => {
-        const src = $(image).attr("data-src");
-        if (src && !$(image).attr("src")) {
-            $(image).attr("src", src);
-        }
-    });
-
     tippy(target, {
         content,
         delay: 0,
         animation: false,
         maxWidth: "none",
         followCursor: true,
+        onMount(instance) {
+            // Tippy detaches hidden content. Each mount needs a connected owner,
+            // including reuse after its previous Blob URL has been released.
+            instance.popper.querySelectorAll(".lazy-tooltip-thumbnail").forEach((image) => {
+                LRR.loadThumbnail(image, image.dataset.src);
+            });
+        },
     }).show(); // Call show() so that the tooltip shows now
 
     $(target).attr("onmouseover", ""); // Don't trigger this function again for this element

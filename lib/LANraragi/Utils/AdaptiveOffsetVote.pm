@@ -9,6 +9,7 @@ use Scalar::Util qw(looks_like_number);
 use POSIX qw(isfinite);
 
 use constant ALGORITHM_VERSION => 'lrr-vips320-v1-vote1';
+use constant MARGIN_ALGORITHM_VERSION => 'lrr-vips320-v1-vote1-margin1';
 
 # The preregistered common rule. Inputs are explicit logical slots, not chapter
 # relationships or archive offsets. Scores are evidence, not probabilities.

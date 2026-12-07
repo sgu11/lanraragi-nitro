@@ -75,3 +75,31 @@ test("archive deletion carries the displayed pair generation and fails closed wi
     await assert.rejects(d.deleteArchive("b", { ...pair, generation: undefined }), { status: 409 });
     assert.equal(requests.length, 1);
 });
+
+test("a top-up waits for the selected deck and shares its result across callers", async () => {
+    const d = harness(async () => {});
+    const first = { id_a: "a", id_b: "b" };
+    const next = { id_a: "c", id_b: "d" };
+    const offsets = [];
+    let finishInitialLoad;
+    d.fetchPairs = async (_, offset = 0) => {
+        offsets.push(offset);
+        if (offset === 1) return { pairs: [next], filtered_total: 2 };
+        if (offsets.length === 1) {
+            return new Promise((resolve) => { finishInitialLoad = resolve; });
+        }
+        return { pairs: [first], filtered_total: 2 };
+    };
+    d.renderActivePair = d.renderQueueRail = d.updateReviewMetrics = () => {};
+    const initial = d.loadPairs();
+    const topUp = d.loadMorePairs();
+    assert.equal(d.loadMorePairs(), topUp);
+    await Promise.resolve();
+    assert.deepEqual(offsets, [0]);
+    finishInitialLoad({ pairs: [first], filtered_total: 2 });
+    await Promise.all([initial, topUp]);
+    assert.deepEqual(offsets, [0, 0, 1]);
+    assert.equal(d.state.pairs.length, 2);
+    assert.equal(d.state.pairs[0], first);
+    assert.equal(d.state.pairs[1], next);
+});

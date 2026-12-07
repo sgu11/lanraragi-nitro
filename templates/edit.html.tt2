@@ -104,6 +104,15 @@
 						</td>
 					</tr>
 
+					[% IF is_tank %]
+					<tr>
+						<td></td>
+						<td style="float: left; ">
+							<b>[% c.lh("Tankoubons contain all of their Archives' tags by default. You can add custom additional tags here.") %]</b>
+						</td>
+					</tr>
+					[% END %]
+
 					[% UNLESS is_tank %]
 					<tr>
 						<td style='text-align:left; width:100px; vertical-align:top'>[% c.lh("Import Tags from Plugin :") %] <br />
@@ -144,12 +153,12 @@
 								[% FOREACH archive IN archive_data %]
 								<li data-id="[% archive.arcid %]">
 									<i class="fas fa-grip-vertical drag-handle"></i>
-									<span class="arc-title" onmouseover="IndexTable.buildImageTooltip(this)">
+									<span class="arc-title">
 										[% archive.title | html %]
 									</span>
 									<div class="caption" style="display: none;">
 										<img style="height:300px" src='[% c.url_for("/api/archives/$archive.arcid/thumbnail") %]'
-											onerror="this.src=`new LRR.ApiURL('/img/noThumb.png')`">
+											onerror="this.onerror=null;this.src='[% c.url_for("/img/noThumb.png") %]'">
 									</div>
 									<a class="edit-archive-link" title="[% c.lh("Edit Archive Metadata") %]" href="[% c.url_for("/edit").query("id=$archive.arcid") %]" target="_blank" rel="noopener">
 										<i class="fas fa-pencil-alt"></i>

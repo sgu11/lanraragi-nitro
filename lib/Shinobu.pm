@@ -31,7 +31,7 @@ use File::Basename;
 use Encode;
 
 use LANraragi::Utils::Archive    qw(extract_thumbnail);
-use LANraragi::Utils::Database   qw(invalidate_cache compute_id change_archive_id get_arcsize add_timestamp_tag add_archive_to_redis add_arcsize add_pagecount);
+use LANraragi::Utils::Database   qw(invalidate_cache compute_id resolve_archive_id change_archive_id get_arcsize add_timestamp_tag add_archive_to_redis add_arcsize add_pagecount);
 use LANraragi::Utils::Logging    qw(get_logger);
 use LANraragi::Utils::Generic    qw(is_archive exec_with_lock_pure get_minion_mce_worker_count);
 use LANraragi::Utils::Redis      qw(redis_encode);
@@ -234,20 +234,29 @@ sub update_filemap {
     if (@existingfiles) {
         my $redis_arc = LANraragi::Model::Config->get_redis;
 
-        # Batch-fetch all arcsize values in one pipeline round-trip.
-        # Pipelined hget callback is (reply, error) — use $_[0] for the value.
+        # Batch-fetch arcsize and canonical file path in one pipeline round-trip
+        # instead of issuing N serial get_archive_path() calls on startup.
+        # Pipelined hmget callback is (reply, error) — use $_[0] for the arrayref.
         my @ids = map { $filemap{$_} } @existingfiles;
-        my @cached_sizes;
+        my @cached_meta;
         for my $id (@ids) {
-            $redis_arc->hget( $id, "arcsize", sub { push @cached_sizes, $_[0] } );
+            $redis_arc->hmget( $id, "arcsize", "file", sub { push @cached_meta, $_[0] } );
         }
         $redis_arc->wait_all_responses;
 
         for my $i ( 0 .. $#existingfiles ) {
             my $file            = $existingfiles[$i];
             my $id              = $ids[$i];
-            my $current_arcsize = $cached_sizes[$i] // 0;
+            my $meta            = $cached_meta[$i] || [];
+            my $current_arcsize = $meta->[0] // 0;
             my $actual_size     = -s $file;
+            my $canonical       = defined $meta->[1] ? create_path( $meta->[1] ) : undef;
+            # Alias sizes cannot describe the selected file. Re-ingest missing
+            # hashes and aliases so full-content collisions get separate IDs.
+            if ( !defined $canonical || "$canonical" ne "$file" ) {
+                push @newfiles, $file;
+                next;
+            }
 
             if ( $actual_size && $current_arcsize != $actual_size ) {
                 $logger->info("arcsize mismatch for $id (cached: " . ($current_arcsize || "none") . ", actual: $actual_size), updating!");
@@ -337,10 +346,23 @@ sub add_to_filemap ( $redis_cfg, $file ) {
             die $compute_error;
         }
 
-        # Acquire exclusive metadata and file write access for archive by ID with 1m timeout
+        my $prefix_id = $id;
+        $id = resolve_archive_id($file, $prefix_id, $redis_arc, $redis_cfg->hget("LRR_FILEMAP", $file), 1);
+        # Serialize the shared prefix as well as the resolved content ID.
         my ($acquired, $is_new) = exec_with_lock_pure(
-            [ "archive-write:$id" ],
-            sub { update_filemap_entry( $logger, $id, $file, $redis_cfg, $redis_arc ) },
+            [ sort map { "archive-write:$_" } ($prefix_id eq $id ? ($id) : ($prefix_id, $id)) ],
+            sub {
+                die "Archive identity changed during ingest; retry.\n"
+                    unless resolve_archive_id($file, $prefix_id, $redis_arc, $redis_cfg->hget("LRR_FILEMAP", $file), 1) eq $id;
+                my $new = update_filemap_entry( $logger, $id, $file, $redis_cfg, $redis_arc );
+                if ( $new && !$redis_arc->exists($id) ) {
+                    my $search = LANraragi::Model::Config->get_redis_search;
+                    add_archive_to_redis($id, $file, $redis_arc, $search);
+                    $search->quit;
+                }
+                $redis_cfg->sadd('LRR_SPLIT_PREFIXES', $prefix_id) if $id ne $prefix_id;
+                return $new;
+            },
             undef, 60
         );
 
@@ -385,7 +407,9 @@ sub update_filemap_entry ( $logger, $id, $file, $redis_cfg, $redis_arc ) {
                   : $pending_id ne $filemap_id && $redis_arc->exists($pending_id) ? $pending_id
                   : undef;
 
-                if ( defined $partial_id && $partial_id ne $id ) {
+                my $partial_path = defined $partial_id ? get_archive_path($redis_arc, $partial_id) : undef;
+                if ( defined $partial_id && $partial_id ne $id
+                    && defined $partial_path && "$partial_path" eq "$file" ) {
                     change_archive_id( $partial_id, $id );
                     eval { enqueue_first_spread_start_detection($id); };
                     $logger->warn("Failed to enqueue first-spread-start detection for $id: $@") if $@;
@@ -400,6 +424,19 @@ sub update_filemap_entry ( $logger, $id, $file, $redis_cfg, $redis_arc ) {
         $logger->debug("$file was logged but is already in the filemap!");
 
         if ( $filemap_id ne $id ) {
+            my $previous_path = $redis_arc->exists($filemap_id) ? get_archive_path($redis_arc, $filemap_id) : undef;
+            if ( !defined $previous_path || "$previous_path" ne "$file" ) {
+                # This is a hidden variant, not a modification of the selected
+                # archive. Never rename its metadata or reading state.
+                $redis_cfg->hset("LRR_FILEMAP", $file, $id);
+                my $selected = $redis_arc->exists($id) ? get_archive_path($redis_arc, $id) : undef;
+                if ( defined $selected && -f $selected ) {
+                    $redis_cfg->hdel("LRR_FILEMAP_PENDING", $file);
+                    return 0;
+                }
+                $redis_cfg->hset("LRR_FILEMAP_PENDING", $file, $id);
+                return 1;
+            }
             $logger->debug("$file has a different ID than the one in the filemap! ($filemap_id)");
             $logger->info("$file has been modified, updating its ID from $filemap_id to $id.");
 
@@ -462,6 +499,12 @@ sub update_filemap_entry ( $logger, $id, $file, $redis_cfg, $redis_arc ) {
         #Update the real file path and title if they differ from the saved one
         #This is meant to always track the current filename for the OS.
         unless ( $file eq $filecheck ) {
+            if ( defined $filecheck && -f $filecheck ) {
+                # Byte-identical copies share an entry without stealing its
+                # selected file or leaving an unfinished ingestion marker.
+                $redis_cfg->hdel("LRR_FILEMAP_PENDING", $file);
+                return 0;
+            }
             $logger->debug("File name discrepancy detected between DB and filesystem!");
             $logger->debug("Filesystem: $file");
             $logger->debug("Database: $filecheck");
@@ -532,7 +575,9 @@ sub new_file_callback ($name) {
 
     my $job_id = eval {
         LANraragi::Model::Config->get_minion->enqueue(
-            ingest_archive_file => [ $name, $lock_key, $lease_token ] => { priority => 5, attempts => 3 }
+            ingest_archive_file => [ $name, $lock_key, $lease_token,
+                unpack('H*', utf8::is_utf8($name) ? Encode::encode_utf8($name) : $name) ]
+                => { priority => 5, attempts => 3 }
         );
     };
     if ( !$job_id ) {
@@ -615,7 +660,7 @@ sub add_new_file ( $id, $file ) {
 
     my $error;
     eval {
-        add_archive_to_redis( $id, $file, $redis, $redis_search );
+        add_archive_to_redis( $id, $file, $redis, $redis_search ) unless $redis->exists($id);
         add_timestamp_tag( $redis, $id );
         add_pagecount( $redis, $id );
 

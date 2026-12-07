@@ -26,6 +26,7 @@ local *LANraragi::Model::Config::get_redis_search = sub { $redis };
 local *LANraragi::Model::Config::get_redis_config = sub { $redis };
 local *LANraragi::Model::Upload::_close_upload_redis_handles = sub {};
 local *LANraragi::Model::Upload::compute_id = sub { $id };
+local *LANraragi::Model::Upload::resolve_archive_id = sub { $id };
 local *LANraragi::Model::Upload::get_archive_path = sub { $redis->hget($id, 'file') };
 local *LANraragi::Model::Upload::exec_with_lock_pure = sub { (1, $_[1]->()) };
 my $page_generation = 0;

@@ -104,3 +104,17 @@ test("queue failure restores controls and a retry saves before queueing", async 
     await api.triggerScript("plugin");
     assert.equal(calls.length, 4);
 });
+
+test("job polling reports worker failure details and unexpected states", async () => {
+    for (const [reply, expected] of [
+        [{ state: "failed", result: { error: "Backup unavailable" } }, "Backup unavailable"],
+        [{}, "Unexpected Minion job state: undefined"],
+    ]) {
+        const { api, errors } = setup(async () => response(reply));
+        const error = await new Promise((resolve, reject) => {
+            api.checkJobStatus(1, true, () => reject(new Error("Unexpected completion")), resolve);
+        });
+        assert.equal(error.message, expected);
+        assert.equal(errors.length, 1);
+    }
+});

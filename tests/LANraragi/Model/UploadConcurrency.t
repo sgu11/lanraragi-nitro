@@ -89,7 +89,7 @@ subtest 'overlapping requests for a destination cannot share or erase staging' =
     };
     my ($first_status) = upload($first);
     is($first_status, 200, 'lock owner commits');
-    is($second_status, 409, 'same-destination competitor is rejected');
+    is($second_status, 503, 'same-destination competitor is retryable');
     is(path($output)->slurp, 'first request bytes', 'file contents match the winning request');
     is(LANraragi::Utils::Database::compute_id($output), $first_id, 'published ID matches actual bytes');
     ok(!$db->exists($second_id), 'loser cannot create metadata');

@@ -18,11 +18,15 @@ sub index {
 
     my $self = shift;
 
-    # Build plugin lists, array of hashes
-    my @metaplugins     = get_plugins("metadata");
-    my @loginplugins    = get_plugins("login");
-    my @scriptplugins   = get_plugins("script");
-    my @downloadplugins = get_plugins("download");
+    # Build plugin lists in a single pass instead of scanning all plugins 4 times
+    my ( @metaplugins, @loginplugins, @scriptplugins, @downloadplugins );
+    for my $plugin ( get_plugins("all") ) {
+        my $type = $plugin->{type} // "";
+        if    ( $type eq "metadata" ) { push @metaplugins,     $plugin; }
+        elsif ( $type eq "login" )    { push @loginplugins,    $plugin; }
+        elsif ( $type eq "script" )   { push @scriptplugins,   $plugin; }
+        elsif ( $type eq "download" ) { push @downloadplugins, $plugin; }
+    }
 
     $self->render(
         template      => "plugins",

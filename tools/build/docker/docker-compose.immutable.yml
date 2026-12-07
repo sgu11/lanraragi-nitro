@@ -1,0 +1,26 @@
+# Immutable BuildKit deployment compose template (eliminates per-file public/ bind mounts).
+# Build from the repo root with:
+#   DOCKER_BUILDKIT=1 docker compose -f tools/build/docker/docker-compose.immutable.yml build
+# Because Dockerfile stages copy CPAN + npm vendor assets before copying lib/templates/public/locales,
+# code-only rebuilds reuse the dependency layers and finish in seconds with single-digest rollback.
+services:
+  lanraragi:
+    build:
+      context: ../../..
+      dockerfile: tools/build/docker/Dockerfile
+    image: lrr-local:${LRR_IMAGE_TAG:-dev}
+    container_name: lanraragi
+    restart: unless-stopped
+    ports:
+      - "${LRR_HTTP_PORT:-3000}:3000"
+    environment:
+      LRR_UID: ${LRR_UID:-9001}
+      LRR_GID: ${LRR_GID:-9001}
+      LRR_ASSET_REVISION: ${LRR_ASSET_REVISION:-}
+      LRR_IMAGE_PIPELINE_SLOTS: ${LRR_IMAGE_PIPELINE_SLOTS:-2}
+    volumes:
+      - ${LRR_CONTENT_HOST_PATH:-./content}:/home/koyomi/lanraragi/content
+      - ${LRR_THUMB_HOST_PATH:-./thumb}:/home/koyomi/lanraragi/thumb
+      - ${LRR_DATABASE_HOST_PATH:-./database}:/home/koyomi/lanraragi/database
+      - ${LRR_SIDELOADED_PLUGINS_HOST_PATH:-./plugins/sideloaded}:/home/koyomi/lanraragi/lib/LANraragi/Plugin/Sideloaded
+      - ${LRR_MANAGED_PLUGINS_HOST_PATH:-./plugins/managed}:/home/koyomi/lanraragi/lib/LANraragi/Plugin/Managed

@@ -94,6 +94,30 @@ div.id3:not(.nocrop) img {
   height: 100%;
 }
 
+.archive-thumbnail-link {
+  display: block;
+  width: 95%;
+  height: 100%;
+  margin-inline: auto;
+  border-radius: 7px;
+}
+
+.archive-thumbnail-link:not(:has(img[data-thumbnail-ready])) {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.archive-thumbnail-link img:not([data-thumbnail-ready]) {
+  visibility: hidden;
+}
+
+div.id3.nocrop .archive-thumbnail-link img {
+  max-width: 100%;
+}
+
+div.id3:not(.nocrop) .archive-thumbnail-link img {
+  width: 100%;
+}
+
 div.id4 {
   white-space: nowrap;
 }
@@ -189,7 +213,17 @@ table thead .sorting_disabled a:after {
   margin-top: -10px;
 }
 
+#carousel-loading,
+#carousel-empty {
+  display: flex;
+  height: 344px;
+  justify-content: center;
+  align-items: center;
+}
 
+#carousel-empty {
+  flex-direction: column;
+}
 #msm-selection-count {
   font-weight: bold;
   vertical-align: center;
@@ -562,6 +596,20 @@ li {
   padding-bottom: 6px;
 }
 
+.index-page .dataTables_processing {
+  position: relative;
+  height: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.index-page .dataTables_processing #progress {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  padding: 0;
+}
+
 .indeterminate .bar-container {
   position: absolute;
   margin: 0;
@@ -667,6 +715,18 @@ body.swal2-shown>[aria-hidden="true"] {
 /*Hide elements within the pages on small screens*/
 
 @media all and (max-width: 1000px) {
+  main#i1.sni {
+    box-sizing: border-box;
+  }
+
+  #settings-menu, #order-sortby {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    min-width: 32px;
+  }
+
   #i2 {
     display: none;
   }
@@ -763,7 +823,7 @@ body.swal2-shown>[aria-hidden="true"] {
   #i2,
   [id^="customheader"],
   #tagsheader,
-  td[class^=" customheader"],
+  td[class*="customheader"],
   td.tags {
     display: none;
   }
@@ -910,6 +970,7 @@ body.infinite-scroll #display {
 }
 
 body.infinite-scroll #display img {
+  width: 100%;
   margin: 0 auto;
   cursor: pointer;
 }
@@ -932,6 +993,7 @@ div.fullscreen img {
 #display {
   display: flex;
   justify-content: center;
+  position: relative;
 }
 
 body.reader-cursor-idle #display,

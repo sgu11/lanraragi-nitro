@@ -52,7 +52,8 @@ sub index {
         csslist            => generate_css_detail,
         replacedupe        => $self->LRR_CONF->get_replacedupe,
         language           => $self->LRR_CONF->get_language,
-        excludednamespaces => $self->LRR_CONF->get_excludednamespaces
+        excludednamespaces => $self->LRR_CONF->get_excludednamespaces,
+        ignoredfiles       => $self->LRR_CONF->get_ignoredfiles
     );
 }
 
@@ -79,6 +80,7 @@ sub save_config {
         theme              => scalar $self->req->param('theme'),
         language           => scalar $self->req->param('language'),
         excludednamespaces => scalar $self->req->param('excludednamespaces'),
+        ignoredfiles       => scalar $self->req->param('ignoredfiles'),
 
         # For checkboxes,
         # we check if the parameter exists in the POST to return either 1 or 0.
@@ -101,19 +103,13 @@ sub save_config {
         replacedupe     => ( scalar $self->req->param('replacedupe')     ? '1' : '0' ),
     );
 
-    # Only add newpassword field as password if enablepass = 1
-    if ( $self->req->param('enablepass') ) {
+    delete $confhash{dirname}  if defined $ENV{LRR_DATA_DIRECTORY}  && !defined $confhash{dirname};
+    delete $confhash{thumbdir} if defined $ENV{LRR_THUMB_DIRECTORY} && !defined $confhash{thumbdir};
 
-        # Hash password with authen
-        my $password = $self->req->param('newpassword');
-
-        if ( $password ne "" ) {
-            $confhash{password} = "{CRYPT}" . get_authenticator->hash_password( $password );
-        }
-    }
-
-    # Password check
-    if ( $self->req->param('newpassword') ne $self->req->param('newpassword2') ) {
+    # Password check before hashing so mismatched submits do not burn bcrypt CPU.
+    my $newpassword  = $self->req->param('newpassword')  // '';
+    my $newpassword2 = $self->req->param('newpassword2') // '';
+    if ( $newpassword ne $newpassword2 ) {
         $success   = 0;
         $errormess = "Mismatched passwords.";
     }
@@ -124,6 +120,18 @@ sub save_config {
         || $confhash{sizethreshold} =~ /\D+/ ) {
         $success   = 0;
         $errormess = "Invalid characters.";
+    }
+
+    # Files to ignore must be a valid regex
+    my $ignoredfiles = $confhash{ignoredfiles} // "";
+    if ( $ignoredfiles ne "" && !eval { qr/$ignoredfiles/; 1 } ) {
+        $success   = 0;
+        $errormess = "Invalid regular expression in Exclude files in Archives.";
+    }
+
+    # Only add newpassword field as password if enablepass = 1 and validation passed
+    if ( $success && $self->req->param('enablepass') && $newpassword ne "" ) {
+        $confhash{password} = "{CRYPT}" . get_authenticator->hash_password($newpassword);
     }
 
     #Did all the checks pass ?
@@ -144,7 +152,8 @@ sub save_config {
             }
 
             # For all keys of the hash, add them to the redis config hash with the matching keys.
-            $self->LRR_LOGGER->debug( "Saving $key with value " . $value );
+            my $logged_value = ( $key eq 'apikey' || $key eq 'password' ) ? '[REDACTED]' : $value;
+            $self->LRR_LOGGER->debug( "Saving $key with value " . $logged_value );
             $redis->hset( "LRR_CONFIG", $key, $value );
         }
 
@@ -153,13 +162,13 @@ sub save_config {
         # Purge this worker's config cache so the admin immediately sees the saved values.
         # Other prefork workers pick up the change within 30s via TTL.
         LANraragi::Model::Config::invalidate_config_cache();
+
+        my @computed_tagrules = tags_rules_to_array( $self->req->param('tagrules') );
+        $self->LRR_LOGGER->debug( "Saving computed tag rules : " . encode_json( \@computed_tagrules ) );
+        save_computed_tagrules( \@computed_tagrules );
     }
 
     $redis->quit;
-
-    my @computed_tagrules = tags_rules_to_array( $self->req->param('tagrules') );
-    $self->LRR_LOGGER->debug( "Saving computed tag rules : " . encode_json( \@computed_tagrules ) );
-    save_computed_tagrules( \@computed_tagrules );
 
     $self->render(
         json => {

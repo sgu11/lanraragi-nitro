@@ -7,9 +7,12 @@ ENV WORKER_SOURCE_REVISION=${SOURCE_REVISION} \
     PERL5LIB=/opt/adaptive-offset/lib:/home/koyomi/perl5/lib/perl5 \
     MOJO_MODE=production \
     VIPS_CONCURRENCY=1 \
-    MALLOC_ARENA_MAX=2
+    MALLOC_ARENA_MAX=2 \
+    OMP_THREAD_LIMIT=1
 WORKDIR /opt/adaptive-offset
-COPY lib/LANraragi/Utils/Vips.pm lib/LANraragi/Utils/PageSideDetector.pm lib/LANraragi/Utils/AdaptiveOffsetVote.pm lib/LANraragi/Utils/AdaptiveOffsetWorker.pm ./lib/LANraragi/Utils/
+USER root
+RUN apk add --no-cache tesseract-ocr tesseract-ocr-data-eng
+COPY lib/LANraragi/Utils/Vips.pm lib/LANraragi/Utils/PageSideDetector.pm lib/LANraragi/Utils/AdaptiveOffsetVote.pm lib/LANraragi/Utils/AdaptiveOffsetWorker.pm lib/LANraragi/Utils/AdaptiveOffsetLayout.pm lib/LANraragi/Utils/AdaptiveOffsetFolios.pm ./lib/LANraragi/Utils/
 COPY script/adaptive-offset-worker ./script/adaptive-offset-worker
 USER 10001:10001
 ENTRYPOINT []

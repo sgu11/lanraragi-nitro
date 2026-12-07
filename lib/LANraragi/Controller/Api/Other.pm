@@ -14,11 +14,13 @@ use LANraragi::Utils::Plugins    qw(get_plugin get_plugins use_plugin);
 sub serve_serverinfo {
     my $self = shift;
 
-    my $redis      = $self->LRR_CONF->get_redis_config;
-    my $last_clear = $redis->hget( "LRR_SEARCHCACHE", "created" ) || time;
-    my $restart    = is_restart_pending($redis);
-    my $arc_stat   = LANraragi::Model::Stats::get_archive_count;
-    my $page_stat  = LANraragi::Model::Stats::get_page_stat;
+    my $redis        = $self->LRR_CONF->get_redis_config;
+    my $redis_search = $self->LRR_CONF->get_redis_search;
+    my $last_clear   = $redis_search->hget( "LRR_SEARCHCACHE", "created" ) || time;
+    my $restart      = is_restart_pending($redis);
+    my $arc_stat     = LANraragi::Model::Stats::get_archive_count;
+    my $page_stat    = LANraragi::Model::Stats::get_page_stat;
+    $redis_search->quit();
     $redis->quit();
 
     # A simple endpoint that forwards some info from LRR_CONF.
@@ -29,6 +31,8 @@ sub serve_serverinfo {
             version      => $self->LRR_VERSION,
             version_name => $self->LRR_VERNAME,
             version_desc => $self->LRR_DESC,
+            upload_validation_versions => [1],
+            upload_operation_status_versions => [1],
             has_password => $self->LRR_CONF->enable_pass    ? \1 : \0,
             debug_mode   => $self->LRR_CONF->enable_devmode ? \1 : \0,
             ,
@@ -59,14 +63,16 @@ sub serve_opds_catalog {
 sub serve_opds_item {
     my $self = shift->openapi->valid_input or return;
     my $id   = $self->stash('id');
-    $self->render( text => LANraragi::Model::Opds::generate_opds_item( $self, $id ), format => 'xml' );
+    my $xml  = LANraragi::Model::Opds::generate_opds_item( $self, $id );
+    return $self->render( text => "Archive not found", status => 404 ) unless defined $xml;
+    $self->render( text => $xml, format => 'xml' );
 }
 
 # OPDS-PSE specific endpoint
 sub serve_opds_page {
     my $self = shift->openapi->valid_input or return;
     my $id   = $self->stash('id');
-    my $page = $self->req->param('page') || 1;
+    my $page = ( $self->req->param('page') // 0 ) + 1;
 
     LANraragi::Model::Opds::render_archive_page( $self, $id, $page );
 }
@@ -106,16 +112,17 @@ sub list_plugins {
             $plugin->{parameters} = \@parameters_array;
         }
 
-        my $namerds         = "LRR_PLUGIN_" . uc( $plugin->{namespace} );
-        $plugin->{registry} = $redis->hget( $namerds, "installed_registry" );
-        $plugin->{sha256}   = $redis->hget( $namerds, "installed_sha256" );
+        my $namerds = "LRR_PLUGIN_" . uc( $plugin->{namespace} );
+        my ( $registry, $sha256, $installed_version ) =
+          $redis->hmget( $namerds, "installed_registry", "installed_sha256", "installed_version" );
+        $plugin->{registry} = $registry;
+        $plugin->{sha256}   = $sha256;
 
         # Usually installed_version shouldn't be different from version.
-        my $installed_version   = $redis->hget( $namerds, "installed_version" );
-        my $plugin_version      = $plugin->{version};
+        my $plugin_version = $plugin->{version};
         if ( defined $installed_version && $installed_version ne $plugin_version ) {
             $logger->warn(
-                "Plugin $plugin installed_version='$installed_version' but plugin->version='$plugin_version'"
+                "Plugin $plugin->{namespace} installed_version='$installed_version' but plugin->version='$plugin_version'"
             );
         }
     }

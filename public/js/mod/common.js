@@ -71,6 +71,17 @@ export class ApiURL {
     }
 }
 
+// Share library mutations between tabs and with pages restored from history.
+export const libraryChangeKey = `lrr-library-change:${ApiURL.base_url}`;
+
+export function notifyLibraryChange() {
+    try {
+        localStorage.setItem(libraryChangeKey, `${Date.now()}:${Math.random()}`);
+    } catch {
+        // A blocked storage API must not prevent navigation after deletion.
+    }
+}
+
 /**
  * Helper function to get user logged status based on tt2 userLogged attribute.
  * @returns true if user is logged in, else false.
@@ -148,8 +159,8 @@ export function getTagSearchURL(namespace, tag) {
  * @param {string} url The URL
  */
 export function openInNewTab(url) {
-    const win = window.open(url, "_blank");
-    win.focus();
+    const win = window.open(url, "_blank", "noopener,noreferrer");
+    if (win) win.focus();
 }
 
 /**
@@ -308,6 +319,24 @@ export function buildTagTooltip(target) {
 };
 
 
+let cachedBookmarkRaw = null;
+let cachedBookmarkSet = new Set();
+
+function getBookmarkedArchiveSet() {
+    const raw = localStorage.getItem("bookmarkedArchives") || "[]";
+    if (raw === cachedBookmarkRaw) {
+        return cachedBookmarkSet;
+    }
+    cachedBookmarkRaw = raw;
+    try {
+        const parsed = JSON.parse(raw);
+        cachedBookmarkSet = new Set(Array.isArray(parsed) ? parsed : []);
+    } catch {
+        cachedBookmarkSet = new Set();
+    }
+    return cachedBookmarkSet;
+}
+
 /**
  * Build bookmark icon for an archive.
  * @param {string} id
@@ -318,7 +347,7 @@ export function buildBookmarkIconElement(id, bookmark_class) {
     if (!bookmarkLinkConfigured()) {
         return "";
     }
-    const isBookmarked = JSON.parse(localStorage.getItem("bookmarkedArchives") || "[]").includes(id);
+    const isBookmarked = getBookmarkedArchiveSet().has(id);
     const bookmarkClass = isBookmarked ? "fas fa-bookmark" : "far fa-bookmark";
     const disabledClass = isUserLogged() ? "" : " disabled";
     const style = !isUserLogged() ? `style="opacity: 0.5; cursor: not-allowed;"` : "";
@@ -341,22 +370,17 @@ export function buildThumbnailDiv(data, tagTooltip = true) {
     const bookmarkIcon = buildBookmarkIconElement(id, "thumbnail-bookmark-icon");
 
     const thumbSrc = id.startsWith("TANK_")
-        ? new ApiURL(`/api/tankoubons/${id}/thumbnail?no_fallback=true`)
-        : new ApiURL(`/api/archives/${id}/thumbnail?no_fallback=true`);
+        ? new ApiURL(`/api/tankoubons/${id}/thumbnail?no_fallback=true&thumbv=2`)
+        : new ApiURL(`/api/archives/${id}/thumbnail?no_fallback=true&thumbv=2`);
 
-    // Don't enforce no_fallback=true here, we don't want those divs to trigger Minion jobs
     return `<div class="id1 context-menu swiper-slide" id="${id}">
                 <div class="id2">
                     ${buildStatusDiv(data)}
                     <a href="${reader_url}" title="${encodeHTML(data.title)}">${encodeHTML(data.title)}</a>
                 </div>
                 <div class="${thumbCss}">
-                    <a href="${reader_url}" title="${encodeHTML(data.title)}">
-                        <img style="position:relative;" id="${id}_thumb" src="${new ApiURL("/img/wait_warmly.jpg")}"/>
-                        <i id="${id}_spinner" class="fa fa-4x fa-cog fa-spin ttspinner"></i>
-                        <img loading="lazy" src="${thumbSrc}"
-                                onload="$('#${id}_thumb').remove(); $('#${id}_spinner').remove();"
-                                onerror="this.src='${new ApiURL("/img/noThumb.png")}'"/>
+                    <a class="archive-thumbnail-link" href="${reader_url}" title="${encodeHTML(data.title)}">
+                        <img loading="lazy" data-thumbnail-src="${thumbSrc}" alt=""/>
                     </a>
                     ${bookmarkIcon}
                 </div>
@@ -579,7 +603,7 @@ export function toast(c) {
                 onClose: c.onClose,
                 autoClose: c.hideAfter ?? c.autoClose ?? autoCloseTime[toastType] ?? 7000,
                 closeButton: c.allowToastClose ?? c.closeButton ?? true,
-                hideProgressBar: (typeof (c.loader) === "boolean" && !c.loader) ?? c.hideProgressBar ?? false,
+                hideProgressBar: typeof (c.loader) === "boolean" ? !c.loader : (c.hideProgressBar ?? false),
                 pauseOnHover: c.pauseOnHover ?? true,
                 pauseOnFocusLoss: c.pauseOnFocusLoss ?? true,
                 closeOnClick: c.closeOnClick ?? (!isWarningOrError),
@@ -606,3 +630,106 @@ export function setProgressTracking(_isProgressLocal, _isProgressAuthenticated) 
 export function getProgressTracking() {
     return { isProgressLocal, isProgressAuthenticated };
 }
+
+// Treat asynchronous thumbnail responses as jobs, retaining Blob URLs only for
+// live DOM owners. Lazy observation and four workers bound request concurrency.
+const thumbnailOwners = new Map();
+const thumbnailQueue = [];
+const thumbnailTargets = new Set();
+let thumbnailWorkers = 0;
+const thumbnailObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        thumbnailObserver.unobserve(entry.target);
+        thumbnailTargets.delete(entry.target);
+        if (entry.target.matches("img[data-thumbnail-src]")) loadThumbnail(entry.target);
+        else entry.target.querySelectorAll("img[data-thumbnail-src]").forEach((image) => loadThumbnail(image));
+    }
+}, { rootMargin: "400px" });
+
+export function loadThumbnail(image, source = image.dataset.thumbnailSrc || image.dataset.src) {
+    if (!image.isConnected || !source || thumbnailOwners.has(image)) return;
+    const state = { controller: new AbortController(), blob: null };
+    thumbnailOwners.set(image, state);
+    thumbnailQueue.push(async () => {
+        if (!image.isConnected || state.controller.signal.aborted) return;
+        let expired = false;
+        const timer = setTimeout(() => { expired = true; state.controller.abort(); }, 120000);
+        try {
+            const url = new URL(source, window.location.href);
+            url.searchParams.set("thumbv", "2");
+            url.searchParams.set("no_fallback", "true");
+            while (!state.controller.signal.aborted) {
+                const response = await fetch(url, { signal: state.controller.signal, cache: "no-cache" });
+                if (response.status === 202) {
+                    const { job } = await response.json();
+                    if (job) {
+                        const status = await fetch(new ApiURL(`/api/minion/${job}`), { signal: state.controller.signal, cache: "no-store" });
+                        if (status.ok && (await status.json()).state === "failed") throw new Error("Thumbnail job failed");
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 1000));
+                    continue;
+                }
+                if (!response.ok || !response.headers.get("content-type")?.startsWith("image/")) {
+                    throw new Error(`Thumbnail HTTP ${response.status}`);
+                }
+                const blob = await response.blob();
+                if (state.controller.signal.aborted) return;
+                state.blob = URL.createObjectURL(blob);
+                // The owner observer already handles laziness. Native lazy loading
+                // can wait forever while this image is clipped by its placeholder.
+                image.loading = "eager";
+                image.src = state.blob;
+                await image.decode();
+                image.dataset.thumbnailReady = "true";
+                image.closest(".id3")?.querySelector(".ttspinner")?.remove();
+                return;
+            }
+        } catch {
+            if (image.isConnected && (expired || !state.controller.signal.aborted)) {
+                if (state.blob) URL.revokeObjectURL(state.blob);
+                state.blob = null;
+                image.loading = "eager";
+                image.src = new ApiURL("/img/noThumb.png");
+                await image.decode().catch(() => {});
+                image.dataset.thumbnailReady = "true";
+                image.closest(".id3")?.querySelector(".ttspinner")?.remove();
+            }
+        } finally {
+            clearTimeout(timer);
+        }
+    });
+    pumpThumbnails();
+}
+
+function pumpThumbnails() {
+    while (thumbnailWorkers < 4 && thumbnailQueue.length) {
+        thumbnailWorkers += 1;
+        thumbnailQueue.shift()().finally(() => { thumbnailWorkers -= 1; pumpThumbnails(); });
+    }
+}
+
+function observeThumbnails() {
+    for (const target of thumbnailTargets) {
+        if (target.isConnected) continue;
+        thumbnailObserver.unobserve(target);
+        thumbnailTargets.delete(target);
+    }
+    for (const [image, state] of thumbnailOwners) {
+        if (image.isConnected) continue;
+        state.controller.abort();
+        if (state.blob) URL.revokeObjectURL(state.blob);
+        thumbnailOwners.delete(image);
+    }
+    document.querySelectorAll("img[data-thumbnail-src]").forEach((image) => {
+        if (thumbnailOwners.has(image)) return;
+        // Placeholder and spinner precede the image inside an overflow-hidden
+        // card. Observe the visible card rather than the clipped, unloaded image.
+        const target = image.closest(".id3") || image;
+        if (thumbnailTargets.has(target)) return;
+        thumbnailTargets.add(target);
+        thumbnailObserver.observe(target);
+    });
+}
+new MutationObserver(observeThumbnails).observe(document.documentElement, { childList: true, subtree: true });
+observeThumbnails();

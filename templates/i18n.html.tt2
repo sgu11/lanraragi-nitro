@@ -205,6 +205,8 @@ I18N.GoToPage = "[% c.lh("Go to page:") %]";
 I18N.StampName = "[% c.lh("Enter Stamp name:") %]"
 I18N.StampPlaceholder = "[% c.lh("Stamp name") %]"
 I18N.StampError = "[% c.lh("Error setting up the Stamp") %]"
+I18N.OpenInNewTab = "[% c.lh("Open in New Tab") %]"
+I18N.SaveImage = "[% c.lh("Save image") %]"
 
 I18N.DuplicatesNew = "[% c.lh("New") %]";
 I18N.DuplicatesSameCover = "[% c.lh("Same Cover") %]";
@@ -272,6 +274,14 @@ I18N.ArchiveDeletedError = "[% c.lh("Error while deleting archive") %]";
 
 I18N.UploadProcessing = (jobid) => `[% c.lh("Processing your upload... (Job #\${jobid})") %]`;
 I18N.DownloadProcessing = (jobid) => `[% c.lh("Downloading file... (Job #\${jobid})") %]`;
+I18N.IndexNoMatches = "[% c.lh("No archives match the current filters.") %]";
+I18N.NoTagSuggestions = "[% c.lh("No tag suggestions.") %]";
+I18N.TagSuggestionCount = "[% c.lh("Tag suggestions: {0}") %]";
+I18N.UploadAlreadyPresent = "[% c.lh("Already in library") %]";
+I18N.UploadOpenExisting = "[% c.lh("Open existing archive") %]";
+I18N.CoverScanning = "[% c.lh("Cover scan in progress") %]";
+I18N.CoverNotScanned = "[% c.lh("Not scanned yet") %]";
+I18N.CoverScanIncomplete = "[% c.lh("Scan incomplete") %]";
 I18N.UploadResume1 = "[% c.lh("Processing") %]";
 I18N.UploadResume2 = "[% c.lh("Completed") %]";
 I18N.UploadResume3 = "[% c.lh("Failed") %]";

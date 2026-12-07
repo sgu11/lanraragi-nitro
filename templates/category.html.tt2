@@ -11,8 +11,8 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
 
-    <link type="image/png" rel="icon" href="/favicon.ico" />
-    <link rel="manifest" href="app.webappmanifest" />
+    <link type="image/png" rel="icon" href="[% c.url_for("/favicon.ico") %]" />
+    <link rel="manifest" href="[% c.url_for("/app.webappmanifest") %]" />
     <link rel="stylesheet" type="text/css" href="[% c.url_for("/css/lrr.css?$asset_version") %]" />
     <link rel="stylesheet" type="text/css" href="[% c.url_for("/css/vendor/fontawesome-all.min.css") %]" />
     <link rel="stylesheet" type="text/css" href="[% c.url_for("/css/vendor/ReactToastify.min.css") %]" />
@@ -127,6 +127,10 @@
                 </div>
 
                 <div id="staticcontent" class="checklist" style="display:none;">
+                    <div style="margin-bottom: 10px; text-align: left;">
+                        <input id="category-archive-filter" class="stdinput" type="search"
+                            style="width: 96%;" placeholder="[% c.lh("Search Title, Artist, Series, Language or Tags") %]" />
+                    </div>
                     <div id="tankoubonsection" style="margin-bottom: 10px;">
                         <h3 style="margin-top: 0;">[% c.lh("Tankoubons") %]</h3>
                         <ul id="tankoubonlist" style="list-style: none; padding-left: 0; margin: 0;">

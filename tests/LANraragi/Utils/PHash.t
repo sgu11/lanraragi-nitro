@@ -3,6 +3,7 @@ use warnings;
 use v5.36;
 use Test::More;
 use Cwd qw(getcwd);
+use File::Spec;
 
 my $cwd = getcwd();
 
@@ -59,7 +60,7 @@ note("re-encoding the same image yields a small Hamming distance");
     my $reencoded = LANraragi::Utils::Vips::write_to_buffer($img, ".jpg", 50);
     LANraragi::Utils::Vips::unref_image($img);
 
-    my $tmp = "/tmp/phash_reencoded_$$.jpg";
+    my $tmp = File::Spec->catfile(File::Spec->tmpdir(), "phash_reencoded_$$.jpg");
     open(my $out, '>:raw', $tmp) or die $!;
     print $out $reencoded;
     close $out;

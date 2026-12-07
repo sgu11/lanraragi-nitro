@@ -7,6 +7,8 @@ use Storable qw(nfreeze);
 use Test::More;
 
 use_ok('LANraragi::Controller::Reader');
+no warnings 'redefine';
+local *LANraragi::Model::Reader::page_revision = sub { 'p2-test' };
 
 {
     package ReaderTestRedis;
@@ -33,7 +35,7 @@ sub controller_for ( $value, $error = undef ) {
 my ( $warm, $warm_redis ) = controller_for( nfreeze( [ 'folder/a b?#%.jpg' ] ) );
 is(
     LANraragi::Controller::Reader::_first_page_url( $warm, 'abc123' ),
-    '/api/archives/abc123/page?path=folder/a%20b%3F%23%25.jpg',
+    '/api/archives/abc123/page?path=folder/a%20b%3F%23%25.jpg&v=p2-test',
     'warm cache produces one escaped first-page URL'
 );
 is( $warm_redis->{quit}, 1, 'warm-cache Redis handle is closed' );

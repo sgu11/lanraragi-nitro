@@ -66,6 +66,7 @@ export function createProgressWriteQueue({
             }
             retries += 1;
             await wait(retryDelay);
+            if (queue.pending !== null) return { skipped: true };
         }
     }
 
@@ -81,14 +82,12 @@ export function createProgressWriteQueue({
             }
         }
 
-        queue.active = false;
-        if (queue.pending === null) {
-            queues.delete(key);
-        }
+        queues.delete(key);
     }
 
     function enqueue(key, page, { endpoint = key, keepalive = false } = {}) {
-        const queue = queues.get(key) || { active: false, pending: null };
+        const existing = queues.get(key);
+        const queue = existing || { pending: null };
         const request = {
             key,
             endpoint,
@@ -105,10 +104,7 @@ export function createProgressWriteQueue({
         queue.pending = request;
         queues.set(key, queue);
 
-        if (!queue.active) {
-            queue.active = true;
-            drain(key, queue);
-        }
+        if (!existing) drain(key, queue);
 
         return request.deferred.promise;
     }

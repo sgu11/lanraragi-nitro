@@ -177,10 +177,10 @@ Duplicates.state = {
     reviewedPairs: new Set(),
     removedArchives: new Set(),
     activePairRenderedAt: 0,
-    loadingMore: false,
 };
 
 Duplicates._poller = null;
+Duplicates._statsRequest = null;
 
 Duplicates.syncPreset = function () {
     const value = String(Duplicates.state.threshold);
@@ -196,8 +196,15 @@ Duplicates.updateReviewMetrics = function () {
 };
 
 Duplicates.refreshStats = function () {
-    Duplicates.fetchJSON(new LRR.ApiURL("/api/duplicates/cover/stats"))
+    clearTimeout(Duplicates._poller);
+    Duplicates._poller = null;
+    Duplicates._statsRequest?.abort();
+    const request = new AbortController();
+    Duplicates._statsRequest = request;
+    return Duplicates.fetchJSON(new LRR.ApiURL("/api/duplicates/cover/stats"), { signal: request.signal })
         .then((s) => {
+            if (request.signal.aborted) return;
+            Duplicates._coverStats = s;
             const coverHashed  = s.archives_with_coverhashes || 0;
             const coverPending = s.archives_cover_pending    || 0;
             const coverErrored = s.archives_cover_errored    || 0;
@@ -207,29 +214,19 @@ Duplicates.refreshStats = function () {
             const lastScan     = s.last_scan_ts ? new Date(s.last_scan_ts * 1000).toLocaleString() : "never";
             const sweepDone    = s.cover_sweep_done ? " - sweep complete" : "";
 
-            let emptyReason = "";
-            if (deckSize === 0 && coverHashed === 0) {
-                emptyReason = " - no cover hashes; click Find";
-            } else if (deckSize === 0 && coverPending > 0) {
-                emptyReason = " - pending cover compute jobs";
-            } else if (deckSize === 0 && coverHashed === total) {
-                emptyReason = " - no candidates under threshold";
-            }
-
-            $("#dupes-stats").text(
-                `deck: ${deckSize}/${deckTarget} - covers: ${coverHashed}/${total} (pending ${coverPending}, errored ${coverErrored}) - last scan: ${lastScan}${sweepDone}${emptyReason}`,
-            );
-
-            const anyPending = coverPending > 0;
-            if (anyPending && Duplicates._poller === null) {
-                Duplicates._poller = setInterval(Duplicates.refreshStats, 10000);
-            } else if (!anyPending && Duplicates._poller !== null) {
-                clearInterval(Duplicates._poller);
-                Duplicates._poller = null;
-            }
+            const detail = `deck: ${deckSize}/${deckTarget} - covers: ${coverHashed}/${total} (pending ${coverPending}, errored ${coverErrored}) - last scan: ${lastScan}${sweepDone}`;
+            $("#dupes-stats").text(Duplicates._scanInFlight ? I18N.CoverScanning : Duplicates._scanFailed ? I18N.DuplicatesQueueFailed : detail);
+            $("#dupes-list [data-empty-reason]").text(Duplicates.emptyReason());
         })
         .catch(() => {
-            $("#dupes-stats").text("stats unavailable");
+            if (!request.signal.aborted) $("#dupes-stats").text("stats unavailable");
+        })
+        .finally(() => {
+            if (Duplicates._statsRequest !== request) return;
+            Duplicates._statsRequest = null;
+            if (Duplicates._coverStats?.archives_cover_pending > 0) {
+                Duplicates._poller = setTimeout(Duplicates.refreshStats, 10000);
+            }
         });
 };
 
@@ -256,12 +253,14 @@ Duplicates.fetchPairs = function (limit = Duplicates.state.limit, offset = 0) {
 Duplicates.loadPairs = function () {
     Duplicates._pairsGeneration += 1;
     const generation = Duplicates._pairsGeneration;
-    Duplicates.state.loadingMore = false;
+    Duplicates._pairsTopUp = null;
+    Duplicates.state.total = 0;
     Duplicates.state.pairs = [];
     Duplicates.state.activeIndex = 0;
-    $("#dupes-list").html(`<div class="dupes-loading"><i class="fas fa-spinner fa-spin"></i> ${I18N.DuplicatesLoadingPairs}</div>`);
-    $("#dupes-queue-list").empty();
-    return Duplicates.fetchPairs(Duplicates.state.limit)
+    $("#dupes-review-shell").attr("aria-busy", "true");
+    $("#dupes-active-stage, #dupes-queue-list").prop("inert", true);
+    $("#dupes-load-status").toggle(!$("#dupes-list .dupes-loading").length);
+    Duplicates._pairsLoad = Duplicates.fetchPairs(Duplicates.state.limit)
         .then((data) => {
             if (generation !== Duplicates._pairsGeneration) return;
             Duplicates.state.total = data.filtered_total !== undefined ? data.filtered_total : (data.total || 0);
@@ -278,68 +277,73 @@ Duplicates.loadPairs = function () {
             $("#dupes-list").html(`<div class="dupes-empty-state">${I18N.DuplicatesFailedLoadPairs}</div>`);
             Duplicates.renderQueueRail();
             Duplicates.updateReviewMetrics();
+        })
+        .finally(() => {
+            if (generation !== Duplicates._pairsGeneration) return;
+            Duplicates._pairsLoad = null;
+            $("#dupes-review-shell").attr("aria-busy", "false");
+            $("#dupes-active-stage, #dupes-queue-list").prop("inert", false);
+            $("#dupes-load-status").hide();
+            Duplicates.updateControls();
         });
+    Duplicates.updateControls();
+    return Duplicates._pairsLoad;
 };
 
 Duplicates.loadMorePairs = function () {
-    if (Duplicates.state.loadingMore) return Promise.resolve();
+    if (Duplicates._pairsTopUp) return Duplicates._pairsTopUp;
     const generation = Duplicates._pairsGeneration;
-    Duplicates.state.loadingMore = true;
 
     // Reviewed pairs remain visible in the All/status views. Walk past them
     // instead of repeatedly fetching the same first page forever.
-    const known = new Set([...Duplicates.state.pairs.map(pairMember), ...Duplicates.state.reviewedPairs]);
     const fetchNext = async function (offset = 0) {
         const data = await Duplicates.fetchPairs(Duplicates.state.limit, offset);
         if (generation !== Duplicates._pairsGeneration) return data;
         const rows = data.pairs || [];
-        const incoming = rows.filter((pair) => !known.has(pairMember(pair))
-            && !Duplicates.state.removedArchives.has(pair.id_a) && !Duplicates.state.removedArchives.has(pair.id_b));
+        const known = new Set(Duplicates.state.pairs.map(pairMember));
+        const incoming = rows.filter((pair) => {
+            const member = pairMember(pair);
+            return !known.has(member) && !Duplicates.state.reviewedPairs.has(member)
+                && !Duplicates.state.removedArchives.has(pair.id_a) && !Duplicates.state.removedArchives.has(pair.id_b);
+        });
         if (!incoming.length && rows.length && offset + rows.length < data.filtered_total) {
             return fetchNext(offset + rows.length);
         }
-        return { ...data, pairs: incoming };
-    };
-    return fetchNext()
-        .then((data) => {
-            if (generation !== Duplicates._pairsGeneration) return;
-            Duplicates.state.total = data.filtered_total !== undefined ? data.filtered_total : (data.total || 0);
-            const known = new Set(Duplicates.state.pairs.map(pairMember));
-            const incoming = (data.pairs || []).filter((pair) => {
-                const member = pairMember(pair);
-                return !known.has(member) && !Duplicates.state.reviewedPairs.has(member)
-                    && !Duplicates.state.removedArchives.has(pair.id_a) && !Duplicates.state.removedArchives.has(pair.id_b);
-            });
 
-            if (incoming.length) {
-                Duplicates.state.pairs.push(...incoming);
-                if (Duplicates.state.pairs.length === incoming.length) {
-                    Duplicates.state.activeIndex = 0;
-                    Duplicates.renderActivePair();
-                }
-                Duplicates.renderQueueRail();
-                Duplicates.updateReviewMetrics();
+        Duplicates.state.total = data.filtered_total !== undefined ? data.filtered_total : (data.total || 0);
+        if (incoming.length) {
+            Duplicates.state.pairs.push(...incoming);
+            if (Duplicates.state.pairs.length === incoming.length) {
+                Duplicates.state.activeIndex = 0;
+                Duplicates.renderActivePair();
             }
+            Duplicates.renderQueueRail();
+        }
+        Duplicates.updateReviewMetrics();
+    };
+    Duplicates._pairsTopUp = Promise.resolve(Duplicates._pairsLoad)
+        .then(() => {
+            if (generation === Duplicates._pairsGeneration) return fetchNext();
         })
         .catch(() => { /* top-up is opportunistic */ })
         .finally(() => {
-            if (generation === Duplicates._pairsGeneration) {
-                Duplicates.state.loadingMore = false;
-            }
+            if (generation === Duplicates._pairsGeneration) Duplicates._pairsTopUp = null;
         });
+    return Duplicates._pairsTopUp;
 };
 
 Duplicates.emptyReason = function () {
-    const statsText = $("#dupes-stats").text();
-    if (statsText.includes("pending cover compute")) {
-        return "Cover hash computation is still in progress. Run Find Cover to queue missing hashes.";
-    }
-    if (statsText.includes("no cover hashes")) {
-        return "No cover hashes yet. Click Find Cover to start.";
-    }
+    if (Duplicates._scanInFlight) return I18N.CoverScanning;
+    if (Duplicates._scanFailed) return I18N.DuplicatesQueueFailed;
+    const stats = Duplicates._coverStats;
     if (Duplicates.state.status !== "new") {
         return `No pairs with status "${STATUS_LABELS[Duplicates.state.status] || Duplicates.state.status}".`;
     }
+    if (stats && !stats.last_scan_ts && !stats.archives_cover_pending) return I18N.CoverNotScanned;
+    if (stats?.archives_cover_pending) {
+        return "Cover hash computation is still in progress. Run Find Cover to queue missing hashes.";
+    }
+    if (stats && !stats.cover_sweep_done) return I18N.CoverScanIncomplete;
     return "No cover pairs found at this threshold. Try a higher threshold or click Find Cover.";
 };
 
@@ -420,7 +424,7 @@ Duplicates.renderActivePair = function () {
 
     const pair = Duplicates.state.pairs[Duplicates.state.activeIndex];
     if (!pair) {
-        $("#dupes-list").html(`<div class="dupes-empty-state">${Duplicates.emptyReason()}</div>`);
+        $("#dupes-list").html(`<div class="dupes-empty-state" data-empty-reason>${Duplicates.emptyReason()}</div>`);
         Duplicates.updateReviewMetrics();
         return;
     }
@@ -630,24 +634,29 @@ Duplicates.updateControls = function () {
     $("#dupes-toolbar button, #dupes-toolbar input, #dupes-toolbar select").prop("disabled", reviewing);
     $("#run-find-cover, #run-refresh").prop("disabled", reviewing || !!Duplicates._scanInFlight)
         .attr("aria-busy", String(!!Duplicates._scanInFlight));
-    $("#run-verify").prop("disabled", reviewing || !!Duplicates._verifyInFlight)
+    $("#run-verify").prop("disabled", reviewing || !!Duplicates._verifyInFlight || !!Duplicates._pairsLoad)
         .attr("aria-busy", String(!!Duplicates._verifyInFlight));
 };
 
 Duplicates.runScan = async function (refresh = false) {
     if (Duplicates._scanInFlight) return;
+    Duplicates._scanFailed = false;
     Duplicates._scanInFlight = true;
+    $("#dupes-stats, #dupes-list [data-empty-reason]").text(I18N.CoverScanning);
     Duplicates.updateControls();
     try {
         if (refresh) await Duplicates.refreshDeck();
         const queued = await Duplicates.rebuildCover(refresh);
         await Duplicates.waitForRebuild(queued.job);
+        await Duplicates._pairsTopUp;
         await Duplicates.loadMorePairs();
-        Duplicates.refreshStats();
     } catch (err) {
+        Duplicates._scanFailed = true;
         LRR.showPopUp({ title: I18N.DuplicatesQueueFailed, text: String(err), icon: "error" });
     } finally {
         Duplicates._scanInFlight = false;
+        $("#dupes-list [data-empty-reason]").text(Duplicates.emptyReason());
+        Duplicates.refreshStats();
         Duplicates.updateControls();
     }
 };

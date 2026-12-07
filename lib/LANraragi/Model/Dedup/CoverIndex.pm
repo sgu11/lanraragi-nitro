@@ -453,37 +453,57 @@ LUA
 # --- Refresh: remove orphaned and dismissed pairs -----------------------
 sub refresh_cover_pairs {
     my ($redis_cfg, $redis) = @_;
-    my $SCAN_CAP = 200;
-    my @members  = $redis_cfg->zrange(PAIR_KEY, 0, $SCAN_CAP - 1);
+    my @members  = $redis_cfg->zrange(PAIR_KEY, 0, -1);
     my $orphans = 0;
     my $dismissed = 0;
     my @to_remove;
-
+    my %dismissed_member;
     my %check_ids;
-    for my $member (@members) {
-        if ($redis_cfg->sismember(DISMISSED_KEY, $member)) {
-            push @to_remove, $member;
-            $dismissed++;
-            next;
+
+    if (@members) {
+        my @dismissed_results;
+        my $batch_size = 256;
+        for (my $i = 0; $i < @members; $i += $batch_size) {
+            my $end = $i + $batch_size - 1;
+            $end = $#members if $end > $#members;
+            for my $member (@members[$i .. $end]) {
+                $redis_cfg->sismember(DISMISSED_KEY, $member, sub { push @dismissed_results, [ $member, $_[0] ] });
+            }
+            $redis_cfg->wait_all_responses;
         }
-        my ($a, $b) = split /\|/, $member, 2;
-        $check_ids{$a} = [];
-        $check_ids{$b} = [];
+        for my $r (@dismissed_results) {
+            my ($member, $is_dismissed) = @$r;
+            if ($is_dismissed) {
+                $dismissed_member{$member} = 1;
+                push @to_remove, $member;
+                $dismissed++;
+                next;
+            }
+            my ($a, $b) = split /\|/, $member, 2;
+            $check_ids{$a} = 0;
+            $check_ids{$b} = 0;
+        }
     }
 
     if (%check_ids) {
+        my @id_list = keys %check_ids;
         my @exists_results;
-        for my $id (keys %check_ids) {
-            $redis->exists($id, sub { push @exists_results, [ $id, $_[0] ] });
+        my $batch_size = 256;
+        for (my $i = 0; $i < @id_list; $i += $batch_size) {
+            my $end = $i + $batch_size - 1;
+            $end = $#id_list if $end > $#id_list;
+            for my $id (@id_list[$i .. $end]) {
+                $redis->exists($id, sub { push @exists_results, [ $id, $_[0] ] });
+            }
+            $redis->wait_all_responses;
         }
-        $redis->wait_all_responses;
         for my $r (@exists_results) {
             $check_ids{$r->[0]} = $r->[1];
         }
     }
 
     for my $member (@members) {
-        next if $redis_cfg->sismember(DISMISSED_KEY, $member);
+        next if $dismissed_member{$member};
         my ($a, $b) = split /\|/, $member, 2;
         if (!($check_ids{$a} // 0) || !($check_ids{$b} // 0)) {
             push @to_remove, $member;

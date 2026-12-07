@@ -15,12 +15,13 @@ use List::MoreUtils qw(uniq);
 use File::Copy qw(copy);
 use File::Path qw(make_path);
 
-use LANraragi::Utils::Archive  qw(extract_thumbnail);
+use LANraragi::Utils::Archive  qw(extract_thumbnail copy_thumbnail);
 use LANraragi::Utils::Database qw(invalidate_cache get_archive_json_multi get_tankoubons_by_file update_indexes);
 use LANraragi::Utils::Generic  qw(array_difference filter_hash_by_keys render_api_response);
-use LANraragi::Utils::ImageResponse qw(render_thumbnail_placeholder);
+use LANraragi::Utils::ImageResponse qw(render_thumbnail_placeholder render_thumbnail_file);
 use LANraragi::Utils::Logging  qw(get_logger);
 use LANraragi::Utils::Redis    qw(redis_decode redis_encode);
+use LANraragi::Utils::RedisScript qw(evalsha_cached);
 use LANraragi::Utils::String   qw(trim trim_CRLF);
 use LANraragi::Utils::Tags     qw(join_tags_to_string split_tags_to_array);
 
@@ -31,6 +32,7 @@ our @EXPORT_OK = qw(tank_has_archive_in_set set_tank_tags get_tank_unified_tags 
 
 sub _tank_thumbnail_mime ($format) {
     return {
+        avif => "image/avif",
         jpg => "image/jpeg",
         jxl => "image/jxl",
         png => "image/png",
@@ -38,13 +40,7 @@ sub _tank_thumbnail_mime ($format) {
 }
 
 sub _render_tank_thumbnail_file ( $self, $thumbname, $format ) {
-    $self->res->headers->cache_control('public, max-age=2592000, immutable');
-    $self->res->headers->header('Vary', 'Accept');
-    $self->render_file(
-        filepath            => $thumbname,
-        content_disposition => "inline",
-        content_type        => _tank_thumbnail_mime($format)
-    );
+    return render_thumbnail_file($self, $thumbname, _tank_thumbnail_mime($format));
 }
 
 sub _tank_thumbnail_lock_key ( $tank_id, $format ) {
@@ -127,49 +123,31 @@ sub create_tankoubon ( $name, $tank_id ) {
     my $redis_search = LANraragi::Model::Config->get_redis_search;
     my $logger       = get_logger( "Tankoubon", "lanraragi" );
 
-    # Set all fields of the group object
-    unless ( length($tank_id) ) {
-        $tank_id = "TANK_" . time();
-
-        my $isnewkey = 0;
-        until ($isnewkey) {
-
-            # Check if the group ID exists, move timestamp further if it does
-            if ( $redis->exists($tank_id) ) {
-                $tank_id = "TANK_" . ( time() + 1 );
-            } else {
-                $isnewkey = 1;
-            }
-        }
-
-    } else {
-
-        # Get name
-        my @old_name = $redis->zrangebyscore( $tank_id, 0, 0, qw{LIMIT 0 1} );
-        my $n        = redis_decode( $old_name[0] );
-
-        if ( $redis->exists($tank_id) ) {
-            $redis->zrem( $tank_id, $n );
-        }
+    $name = redis_encode($name);
+    my $created = evalsha_cached($redis, 'create_tankoubon', <<'LUA', $tank_id, time(), $name);
+local id, stamp, name = unpack(ARGV)
+if id == '' then
+    id = 'TANK_' .. stamp
+    while redis.call('EXISTS', id) == 1 or redis.call('SISMEMBER', 'LRR_DELETING', id) == 1 do
+        stamp = tonumber(stamp) + 1
+        id = 'TANK_' .. stamp
+    end
+elseif redis.call('SISMEMBER', 'LRR_DELETING', id) == 1 then
+    return {false, {}}
+end
+local names = redis.call('ZRANGEBYSCORE', id, 0, 0)
+redis.call('ZREMRANGEBYSCORE', id, -3, 0)
+redis.call('ZADD', id, 0, 'name_' .. name, -1, 'summary_', -2, 'tags_', -3, 'progress_0')
+redis.call('SADD', 'LRR_TANKS', id)
+return {id, names}
+LUA
+    ($tank_id, my $old_names) = @$created;
+    die "Tankoubon is being deleted. Retry shortly.\n" unless $tank_id;
+    for my $old (@$old_names) {
+        $old =~ s/^name_//;
+        $redis_search->zrem("LRR_TITLES", lc($old) . "\0$tank_id");
     }
-
-    # Restore IDs must remain visible even when the maintained set already contains other tankoubons.
-    $redis->sadd( "LRR_TANKS", $tank_id );
-
-    # Encode name
-    $name = redis_encode( $name );
-
-    # Add the tank name to LRR_TITLES so it shows up in tagless searches when tank grouping is enabled.
-    # Title must be lowercased to match how search queries are processed.
-    my $tank_title_lower = lc($name);
-    $redis_search->zadd( "LRR_TITLES", 0, "$tank_title_lower\0$tank_id" );
-
-    # Default values for metadata
-    # Score 0 is reserved for the name of the tank
-    $redis->zadd( $tank_id, $TANK_METADATA{"name"},     "name_${name}" );
-    $redis->zadd( $tank_id, $TANK_METADATA{"summary"},  "summary_" );
-    $redis->zadd( $tank_id, $TANK_METADATA{"tags"},     "tags_" );
-    $redis->zadd( $tank_id, $TANK_METADATA{"progress"}, "progress_0" );
+    $redis_search->zadd("LRR_TITLES", 0, lc($name) . "\0$tank_id");
 
     $redis->quit;
     $redis_search->quit;
@@ -266,10 +244,16 @@ sub delete_tankoubon ($tank_id) {
 
     if ( $redis->exists($tank_id) ) {
         # Get archives in the tank before deleting, so we can re-add them to LRR_TANKGROUPED
+        $redis->sadd('LRR_DELETING', $tank_id);
         my @archives = $redis->zrangebyscore( $tank_id, 1, "+inf" );
 
+        require LANraragi::Model::Category;
+        LANraragi::Model::Category::remove_deleted_member($redis, $tank_id);
+        $redis->multi;
         $redis->srem( "LRR_TANKS", $tank_id );
         $redis->del($tank_id);
+        $redis->srem('LRR_DELETING', $tank_id);
+        $redis->exec;
 
         # The ID will remain in LRR_TITLES until the next stats compute, but this'll prevent it from appearing in search.
         $redis_search->srem( "LRR_TANKGROUPED", $tank_id );
@@ -396,7 +380,6 @@ sub update_archive_list ( $tank_id, $data ) {
 
         my @origs = $redis->zrangebyscore( $tank_id, 1, "+inf" );
         my @diff  = array_difference( \@tank_archives, \@origs );
-        my @update;
 
         # Collect tags from removed archives for index cleanup
         my @removed_tags;
@@ -414,41 +397,37 @@ sub update_archive_list ( $tank_id, $data ) {
             $has_other_tank{$arc_id} = @other_tanks ? 1 : 0;
         }
 
-        $redis->multi;
+        my $committed = evalsha_cached($redis, 'replace_tank_members', <<'LUA', $tank_id, scalar(@origs), @origs, @tank_archives);
+local tank, size = ARGV[1], tonumber(ARGV[2])
+if redis.call('EXISTS', tank) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', tank) == 1 then return 0 end
+local current = redis.call('ZRANGEBYSCORE', tank, 1, '+inf')
+if #current ~= size then return 0 end
+for i, member in ipairs(current) do
+    if member ~= ARGV[i + 2] then return 0 end
+end
+for i = size + 3, #ARGV do
+    if redis.call('EXISTS', ARGV[i]) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', ARGV[i]) == 1 then return 0 end
+end
+redis.call('ZREMRANGEBYSCORE', tank, 1, '+inf')
+for i = size + 3, #ARGV do redis.call('ZADD', tank, i - size - 2, ARGV[i]) end
+return 1
+LUA
+        unless ($committed) {
+            $redis->quit;
+            $redis_search->quit;
+            return (0, "Tankoubon or its members changed. Retry the request.");
+        }
+
         $redis_search->multi;
-
-        # Remove the ones not in the order
-        if (@diff) {
-            $redis->zrem( $tank_id, @diff );
-
-            # Make removed archives visible in search again unless other tanks contain them
-            foreach my $arc_id (@diff) {
-                unless ( $has_other_tank{$arc_id} ) {
-                    $redis_search->sadd( "LRR_TANKGROUPED", $arc_id );
-                }
-            }
+        for my $arc_id (@diff) {
+            $redis_search->sadd("LRR_TANKGROUPED", $arc_id) unless $has_other_tank{$arc_id};
         }
-
-        # Prepare zadd array
-        my $len = @tank_archives;
-
-        if ( $len == 0 ) {
-            $redis_search->srem( "LRR_TANKGROUPED", $tank_id );
+        if (@tank_archives) {
+            $redis_search->sadd("LRR_TANKGROUPED", $tank_id);
+            $redis_search->srem("LRR_TANKGROUPED", @tank_archives);
         } else {
-            $redis_search->sadd( "LRR_TANKGROUPED", $tank_id );
-
-            for ( my $i = 0; $i < $len; $i = $i + 1 ) {
-                push @update, $i + 1;
-                push @update, $tank_archives[$i];
-
-                # Remove the ID if present, as it's been absorbed into the tank
-                $redis_search->srem( "LRR_TANKGROUPED", $tank_archives[$i] );
-            }
-
-            # Update
-            $redis->zadd( $tank_id, @update );
+            $redis_search->srem("LRR_TANKGROUPED", $tank_id);
         }
-        $redis->exec;
         $redis_search->exec;
 
         $redis->quit;
@@ -476,33 +455,21 @@ sub add_to_tankoubon ( $tank_id, $arc_id ) {
     my $redis  = LANraragi::Model::Config->get_redis;
     my $err    = "";
 
-    if ( $redis->exists($tank_id) ) {
+    my $status = evalsha_cached($redis, 'add_tank_member', <<'LUA', $tank_id, $arc_id);
+local tank, archive = unpack(ARGV)
+if redis.call('EXISTS', tank) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', tank) == 1 then return -1 end
+if redis.call('EXISTS', archive) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', archive) == 1 then return -2 end
+if redis.call('ZSCORE', tank, archive) then return 0 end
+local last = redis.call('ZREVRANGEBYSCORE', tank, '+inf', 1, 'WITHSCORES', 'LIMIT', 0, 1)
+redis.call('ZADD', tank, (tonumber(last[2]) or 0) + 1, archive)
+return 1
+LUA
+    $redis->quit;
 
-        unless ( $redis->exists($arc_id) ) {
-            $err = "$arc_id does not exist in the database.";
-            $logger->error($err);
-            $redis->quit;
-            return ( 0, $err );
-        }
-
-        if ( $redis->zscore( $tank_id, $arc_id ) ) {
-            $err = "$arc_id already present in category $tank_id, doing nothing.";
-            $logger->warn($err);
-            $redis->quit;
-            return ( 1, $err );
-        }
-
-        # Append after the last member, independently of metadata count and
-        # legacy score offsets. Bulk updates number members from one.
-        my $count = $redis->zcount( $tank_id, 1, "+inf" );
-        my @last = $count
-          ? $redis->zrangebyscore( $tank_id, 1, "+inf", "WITHSCORES", "LIMIT", $count - 1, 1 )
-          : ();
-        my $score = @last ? $last[1] + 1 : 1;
-
-        $redis->zadd( $tank_id, $score, $arc_id );
-        $redis->quit;
-
+    if ($status == 0) {
+        return (1, "$arc_id already present in category $tank_id, doing nothing.");
+    }
+    if ($status == 1) {
         # Adding an archive to the tank will always hide it from main search, and show the tank instead
         $redis = LANraragi::Model::Config->get_redis_search;
         $redis->srem( "LRR_TANKGROUPED", $arc_id );
@@ -516,7 +483,7 @@ sub add_to_tankoubon ( $tank_id, $arc_id ) {
         return ( 1, $err );
     }
 
-    $err = "$tank_id doesn't exist in the database!";
+    $err = $status == -2 ? "$arc_id does not exist in the database." : "$tank_id doesn't exist in the database!";
     $logger->warn($err);
     $redis->quit;
     return ( 0, $err );
@@ -540,41 +507,22 @@ sub remove_from_tankoubon ( $tank_id, $arcid ) {
             return ( 0, $err );
         }
 
-        # Get the score for reference
-        my $score = $redis->zscore( $tank_id, $arcid );
-
-        unless ($score) {
-            $err = "$arcid not in tankoubon $tank_id, doing nothing.";
-            $logger->warn($err);
-            $redis->quit;
-            return ( 0, $err );
-        }
-
-        my $position = $redis->zcount( $tank_id, 1, $score );
-
-        # Get archive's tags before removal for index cleanup
         my $arc_tags_str = redis_decode( $redis->hget( $arcid, "tags" ) ) // "";
         my @arc_tags = split_tags_to_array($arc_tags_str);
-
-        # Get all the elements after the one to remove to update the score
-        my %toupdate = $redis->zrangebyscore( $tank_id, $score + 1, "+inf", "WITHSCORES" );
-
-        my @update;
-
-        # Build new scores
-        foreach my $i ( keys %toupdate ) {
-            push @update, $toupdate{$i} - 1;
-            push @update, $i;
+        my $position = evalsha_cached($redis, 'remove_tank_member', <<'LUA', $tank_id, $arcid);
+local tank, member = unpack(ARGV)
+local score = tonumber(redis.call('ZSCORE', tank, member))
+if not score or score < 1 then return 0 end
+local position = redis.call('ZCOUNT', tank, 1, score)
+local following = redis.call('ZRANGEBYSCORE', tank, score + 1, '+inf')
+redis.call('ZREM', tank, member)
+for _, archive in ipairs(following) do redis.call('ZINCRBY', tank, -1, archive) end
+return position
+LUA
+        unless ($position) {
+            $redis->quit;
+            return (0, "$arcid not in tankoubon $tank_id, doing nothing.");
         }
-
-        # Remove element
-        $redis->zrem( $tank_id, $arcid );
-
-        # Update scores
-        if ( scalar @update ) {
-            $redis->zadd( $tank_id, @update );
-        }
-
         if ( $redis->zcount( $tank_id, 1, "+inf" ) == 0 ) {
 
             # No elements in tank, remove it from search
@@ -642,10 +590,13 @@ sub get_tankoubons_containing_archive ($arcid) {
 sub update_metadata_field ( $tank_id, $field, $value ) {
     my $redis = LANraragi::Model::Config->get_redis;
 
-    $redis->zremrangebyscore( $tank_id, $TANK_METADATA{$field}, $TANK_METADATA{$field} );
-    $redis->zadd( $tank_id, $TANK_METADATA{$field}, redis_encode("${field}_${value}") );
-
-    return 1;
+    return evalsha_cached($redis, 'update_tank_metadata_field', <<'LUA', $tank_id, $TANK_METADATA{$field}, redis_encode("${field}_${value}"));
+local tank, score, value = unpack(ARGV)
+if redis.call('EXISTS', tank) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', tank) == 1 then return 0 end
+redis.call('ZREMRANGEBYSCORE', tank, score, score)
+redis.call('ZADD', tank, score, value)
+return 1
+LUA
 }
 
 # update_tank_progress(tank_id, page)
@@ -653,22 +604,8 @@ sub update_metadata_field ( $tank_id, $field, $value ) {
 #   Returns 1 on success, 0 on failure alongside an error message.
 sub update_tank_progress ( $tank_id, $page ) {
 
-    my $logger = get_logger( "Tankoubon", "lanraragi" );
-    my $redis  = LANraragi::Model::Config->get_redis;
-    my $err    = "";
-
-    unless ( $redis->exists($tank_id) ) {
-        $err = "$tank_id doesn't exist in the database!";
-        $logger->warn($err);
-        $redis->quit;
-        return ( 0, $err );
-    }
-
-    $redis->quit;
-
-    update_metadata_field( $tank_id, "progress", $page );
-
-    return ( 1, $err );
+    return update_metadata_field($tank_id, "progress", $page)
+        ? (1, "") : (0, "$tank_id doesn't exist in the database!");
 }
 
 sub fetch_metadata_fields ($tank_id) {
@@ -913,18 +850,10 @@ sub serve_tankoubon_thumbnail {
 
     my $thumbdir        = LANraragi::Model::Config->get_thumbdir;
     my $use_jxl         = LANraragi::Model::Config->get_jxlthumbpages;
-    my $format          = $use_jxl         ? 'jxl' : 'jpg';
-    my $fallback_format = $format eq 'jxl' ? 'jpg' : 'jxl';
-
-    my $thumbbase      = "$thumbdir/TA/$tank_id";
-    my $thumbname      = "$thumbbase.$format";
-    my $fallback_thumb = "$thumbbase.$fallback_format";
-
-    unless ( -e $thumbname ) {
-        $thumbname = $fallback_thumb;
-    }
-
-    unless ( -e $thumbname ) {
+    my $format = LANraragi::Model::Config->enable_avif_thumbnails ? 'avif' : $use_jxl ? 'jxl' : 'jpg';
+    my $thumbbase = "$thumbdir/TA/$tank_id";
+    my ($thumbname) = grep { -s $_ } map { "$thumbbase.$_" } ($format, grep { $_ ne $format } qw(avif jxl jpg));
+    unless ($thumbname) {
 
         if ($no_fallback) {
 
@@ -944,7 +873,8 @@ sub serve_tankoubon_thumbnail {
         return;
     }
 
-    _render_tank_thumbnail_file( $self, $thumbname, $thumbname =~ /\.jxl$/ ? "jxl" : "jpg" );
+    my ($actual_format) = $thumbname =~ /\.(avif|jxl|jpg)$/;
+    _render_tank_thumbnail_file($self, $thumbname, $actual_format);
 }
 
 # update_tankoubon_thumbnail(self, tank_id)
@@ -959,7 +889,7 @@ sub update_tankoubon_thumbnail {
     my $logger   = get_logger( "Tankoubon", "lanraragi" );
     my $thumbdir = LANraragi::Model::Config->get_thumbdir;
     my $use_jxl  = LANraragi::Model::Config->get_jxlthumbpages;
-    my $format   = $use_jxl ? 'jxl' : 'jpg';
+    my $format = LANraragi::Model::Config->enable_avif_thumbnails ? 'avif' : $use_jxl ? 'jxl' : 'jpg';
 
     my ( $arc_id, $local_page ) = translate_global_page( $tank_id, $page );
 
@@ -977,7 +907,7 @@ sub update_tankoubon_thumbnail {
 
         # Copy extracted page thumbnail to the tank's cover thumbnail path
         make_path("$thumbdir/TA") unless -d "$thumbdir/TA";
-        copy( $newthumb, $tank_thumb );
+        copy_thumbnail($newthumb, $tank_thumb);
 
     } catch ($e) {
         render_api_response( $self, "update_tankoubon_thumbnail", $e );
@@ -1012,6 +942,14 @@ sub tank_has_archive_in_set ( $tank_id, $set_ref ) {
         return 1 if exists $set_ref->{$arc};
     }
     return 0;
+}
+
+sub get_full_tags( $tank_id ) {
+    my $unified  = get_tank_unified_tags($tank_id);
+    my @all_tags = ( @{ $unified->{own_tags} }, @{ $unified->{imputed_tags} } );
+    my $tags = join(",", @all_tags);
+
+    return $tags;
 }
 
 1;

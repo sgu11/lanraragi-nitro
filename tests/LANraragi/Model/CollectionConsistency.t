@@ -81,6 +81,58 @@ subtest 'category edits invalidate warm searches and accept an empty predicate' 
     is_deeply(search_ids('', $category), [sort @ids], 'deleted category cannot reuse cached restriction');
 };
 
+subtest 'category creation advances past multiple same-second IDs' => sub {
+    reset_library();
+    my $commit = \&LANraragi::Model::Category::evalsha_cached;
+    local *LANraragi::Model::Category::evalsha_cached = sub {
+        $_[3] = 1000000000 if $_[1] eq 'create_category';
+        return $commit->(@_);
+    };
+    my @created = map { LANraragi::Model::Category::create_category("Category $_", '', 0, '') } 0 .. 2;
+    is_deeply(\@created, [qw(SET_1000000000 SET_1000000001 SET_1000000002)]);
+    my @names = map { $db->hget($_, 'name') } @created;
+    is_deeply(\@names, ['Category 0', 'Category 1', 'Category 2']);
+};
+
+subtest 'category membership commits against the current Redis state' => sub {
+    reset_library();
+    LANraragi::Model::Category::create_category('Static', '', 0, $category);
+    my $other = Redis->new(sock => "$guard->{dir}/redis.sock");
+    my $commit = \&LANraragi::Model::Category::evalsha_cached;
+    my $before_commit;
+    local *LANraragi::Model::Category::evalsha_cached = sub {
+        if (my $interleave = $before_commit) {
+            $before_commit = undef;
+            $interleave->();
+        }
+        return $commit->(@_);
+    };
+
+    $before_commit = sub { $other->hset($category, archives => qq{["$ids[0]"]}) };
+    my ($added) = LANraragi::Model::Category::add_to_category($category, $ids[1]);
+    ok($added, 'addition retries after a competing write');
+    my %cat = LANraragi::Model::Category::get_category($category);
+    is_deeply($cat{archives}, [@ids[0, 1]], 'both members remain in insertion order');
+
+    $before_commit = sub {
+        $other->hset($category, archives => qq{["$ids[0]","$ids[1]","$ids[2]"]});
+    };
+    my ($removed) = LANraragi::Model::Category::remove_from_category($category, $ids[0]);
+    ok($removed, 'removal retries after a competing addition');
+    %cat = LANraragi::Model::Category::get_category($category);
+    is_deeply($cat{archives}, [@ids[1, 2]], 'removal preserves the concurrent addition');
+
+    $before_commit = sub { $other->del($ids[0]) };
+    my ($missing, $message) = LANraragi::Model::Category::add_to_category($category, $ids[0]);
+    ok(!$missing, 'addition rechecks member existence at commit');
+    like($message, qr/does not exist/);
+
+    $before_commit = sub { $other->del($category) };
+    ($removed) = LANraragi::Model::Category::remove_from_category($category, $ids[1]);
+    ok(!$removed, 'removal fails when the category was deleted concurrently');
+    ok(!$db->exists($category), 'removal does not recreate a deleted category');
+};
+
 subtest 'incremental and rebuilt indexes preserve archive and unified tank tags' => sub {
     reset_library();
     LANraragi::Utils::Database::set_tags($ids[0], 'artist:alice, date_added:100');

@@ -108,30 +108,32 @@ sub read_file {
         push @tags, "source:hitomi.la/galleries/$fields{gallery_number}.html";
     }
 
+    # Helper for comma-separated multi-value metadata fields so every entry gets its namespace.
+    my $push_namespaced = sub {
+        my ( $ns, $raw, $skip_original ) = @_;
+        return unless defined $raw;
+        for my $entry ( split( /,\s*/, $raw ) ) {
+            $entry = trim($entry);
+            next unless length $entry;
+            next if $skip_original && $entry eq 'original';
+            push @tags, "$ns:$entry";
+        }
+    };
+
     # Artist
-    if ( defined $fields{artist} ) {
-        push @tags, "artist:$fields{artist}";
-    }
+    $push_namespaced->( 'artist', $fields{artist} );
 
     # Group
-    if ( defined $fields{group} ) {
-        push @tags, "group:$fields{group}";
-    }
+    $push_namespaced->( 'group', $fields{group} );
 
     # Type (category)
-    if ( defined $fields{type} ) {
-        push @tags, "category:$fields{type}";
-    }
+    $push_namespaced->( 'category', $fields{type} );
 
     # Series (parody) — "original" means no parody, skip it.
-    if ( defined $fields{series} && $fields{series} ne 'original' ) {
-        push @tags, "parody:$fields{series}";
-    }
+    $push_namespaced->( 'parody', $fields{series}, 1 );
 
     # Character
-    if ( defined $fields{character} ) {
-        push @tags, "character:$fields{character}";
-    }
+    $push_namespaced->( 'character', $fields{character} );
 
     # Tags (preserve explicit namespaces; normalize bare values)
     if ( defined $fields{tags} ) {
@@ -144,9 +146,7 @@ sub read_file {
     }
 
     # Language
-    if ( defined $fields{language} ) {
-        push @tags, "language:$fields{language}";
-    }
+    $push_namespaced->( 'language', $fields{language} );
 
     $hashdata{tags} = join( ', ', sort @tags );
 

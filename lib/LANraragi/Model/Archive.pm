@@ -8,6 +8,8 @@ use warnings;
 use utf8;
 
 use Cwd 'abs_path';
+use Encode qw(encode_utf8);
+use Digest::SHA qw(sha256_hex);
 use Redis;
 use Mojo::JSON  qw(decode_json encode_json);
 use Time::HiRes qw(gettimeofday tv_interval);
@@ -24,10 +26,11 @@ use LANraragi::Utils::Archive    qw(extract_single_file extract_thumbnail is_cbw
 use LANraragi::Utils::Database   qw(invalidate_cache set_title set_tags set_summary get_archive_json get_archive_json_multi);
 use LANraragi::Utils::ImageTransform qw(_crop_cache_key _crop_resize_cache_key _crop_nocrop_cache_key _apply_border_crop);
 use LANraragi::Utils::ImagePipeline;
-use LANraragi::Utils::ImageResponse qw(render_thumbnail_placeholder);
+use LANraragi::Utils::ImageResponse qw(render_thumbnail_placeholder render_thumbnail_file);
 use LANraragi::Utils::Login      qw(is_logged_in_api);
 use LANraragi::Utils::PageCache  qw(fetch put clear_by_id get_generation is_current_generation);
 use LANraragi::Utils::Redis      qw(redis_decode redis_encode);
+use LANraragi::Utils::RedisScript qw(evalsha_cached);
 use LANraragi::Utils::Vips       ();
 use LANraragi::Model::Dedup::CoverIndex;
 use LANraragi::Utils::Path       qw(unlink_path get_archive_path);
@@ -128,10 +131,16 @@ sub generate_page_thumbnails {
     my $use_avif = LANraragi::Model::Config->enable_avif_thumbnails;
     my $use_jxl  = LANraragi::Model::Config->get_jxlthumbpages;
     my $format   = $use_avif ? 'avif' : $use_jxl ? 'jxl' : 'jpg';
-    my $use_hq   = LANraragi::Model::Config->get_hqthumbpages;
 
     # Get the number of pages in the archive
     my $redis = LANraragi::Model::Config->get_redis;
+    if (!$redis->exists($id) || $redis->sismember('LRR_DELETING', $id)) {
+        $redis->quit;
+        return $self->render(
+            openapi => {operation => "generate_page_thumbnails", success => 0, error => "Archive not found."},
+            status => 404
+        );
+    }
     my $pages = $redis->hget( $id, "pagecount" ) // 0;
 
     my $subfolder = substr( $id, 0, 2 );
@@ -149,74 +158,88 @@ sub generate_page_thumbnails {
         }
     }
 
-    if ($should_queue_job) {
-
-        # Check if a job is already queued for this archive
-        if ( $redis->hexists( $id, "thumbjob" ) ) {
-
-            my $existing_id = $redis->hget( $id, "thumbjob" );
-            my $existing_job = $self->minion->job($existing_id);
-            my $job_state    = $existing_job ? $existing_job->info->{state} : undef;
-
-            # If the job is pending or running, don't queue a new job and just return this one
-            if ( defined $job_state && ( $job_state eq "active" || $job_state eq "inactive" ) ) {
-                $self->render(
-                    openapi => {
-                        operation => "generate_page_thumbnails",
-                        success   => 1,
-                        job       => $existing_id
-                    },
-                    status => 202    # 202 Accepted
-                );
-                $redis->quit;
-                return;
-            }
-
-            # Stale thumbjob field (job purged, finished, or failed without the on_failed hook firing).
-            # Clear it so HSETNX below can claim. Only clear if it still matches what we just read.
-            $redis->watch( $id );
-            my $current = $redis->hget( $id, "thumbjob" );
-            if ( defined $current && $current eq $existing_id ) {
-                $redis->multi;
-                $redis->hdel( $id, "thumbjob" );
-                $redis->exec;
-            } else {
-                $redis->unwatch;
-            }
-        }
-
-        # Queue a minion job to generate the thumbnails. Clients can check on its progress through the job ID.
-        my $job_id = $self->minion->enqueue( page_thumbnails => [ $id, $force ] => { priority => 0, attempts => 3 } );
-
-        # Atomic claim: HSETNX returns 1 if we set it, 0 if a concurrent worker won the race.
-        my $claimed = $redis->hsetnx( $id, "thumbjob", $job_id );
-        if ( !$claimed ) {
-
-            # Lost the race. Remove our redundant job and return the winner's id.
-            my $winner = $redis->hget( $id, "thumbjob" );
-            eval { $self->minion->job($job_id)->remove; };
-            $job_id = $winner if defined $winner;
-        }
-        $self->render(
-            openapi => {
-                operation => "generate_page_thumbnails",
-                success   => 1,
-                job       => $job_id
-            },
-            status => 202    # 202 Accepted
-        );
-    } else {
-        $self->render(
-            openapi => {
-                operation => "generate_page_thumbnails",
-                success   => 1,
-                message   => "No job queued, all thumbnails already exist."
-            },
-            status => 200    # 200 OK
+    if (!$should_queue_job) {
+        $redis->quit;
+        return $self->render(
+            openapi => {operation => "generate_page_thumbnails", success => 1,
+                message => "No job queued, all thumbnails already exist."},
+            status => 200
         );
     }
 
+    my $minion = $self->minion;
+    my $existing = $redis->hget($id, 'thumbjob') // '';
+    my $job_id = $existing;
+    unless (_is_active_minion_job($self, $existing)) {
+        my $token = sha256_hex(join(':', $id, $$, gettimeofday(), rand()));
+        my $reservation = evalsha_cached($redis, 'reserve_page_thumbnails', <<'LUA', $id, $existing, $token);
+local id, previous, token = unpack(ARGV)
+if redis.call('EXISTS', id) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', id) == 1 then return -1 end
+if (redis.call('HGET', id, 'thumbjob') or '') ~= previous then return 0 end
+local now = tonumber(redis.call('TIME')[1])
+local pending = tonumber(redis.call('HGET', id, 'thumbjob_reserved_until')) or 0
+if previous == '' and pending > now then return 0 end
+redis.call('HDEL', id, 'thumbjob')
+redis.call('HSET', id, 'thumbjob_token', token, 'thumbjob_reserved_until', now + 30)
+return 1
+LUA
+        if ($reservation < 1) {
+            $job_id = $redis->hget($id, 'thumbjob') // '';
+            unless ($reservation == 0 && _is_active_minion_job($self, $job_id)) {
+                $redis->quit;
+                $self->res->headers->header('Retry-After' => 1) if $reservation == 0;
+                return $self->render(
+                    openapi => {operation => "generate_page_thumbnails", success => 0,
+                        error => $reservation == 0 ? "Thumbnail job is being registered. Retry shortly." : "Archive not found."},
+                    status => $reservation == 0 ? 423 : 404
+                );
+            }
+        } else {
+            $job_id = eval { $minion->enqueue(page_thumbnails => [$id, $force, $token] => {priority => 0, attempts => 3}) };
+            unless ($job_id) {
+                release_page_thumbnail_job($redis, $id, '', $token);
+                $redis->quit;
+                return $self->render(
+                    openapi => {operation => "generate_page_thumbnails", success => 0, error => "Could not queue thumbnail job."},
+                    status => 503
+                );
+            }
+            # A fast worker may already have released this reservation.
+            claim_page_thumbnail_job($redis, $id, $job_id, $token);
+        }
+    }
+    $self->render(
+        openapi => {operation => "generate_page_thumbnails", success => 1, job => $job_id},
+        status => 202
+    );
+
     $redis->quit;
+}
+
+sub claim_page_thumbnail_job ($redis, $id, $job_id, $token) {
+    return evalsha_cached($redis, 'claim_page_thumbnails', <<'LUA', $id, $job_id, $token);
+local id, job, token = unpack(ARGV)
+if redis.call('HGET', id, 'thumbjob_token') ~= token
+    or redis.call('SISMEMBER', 'LRR_DELETING', id) == 1 then return 0 end
+local current = redis.call('HGET', id, 'thumbjob')
+if current and current ~= job then return 0 end
+redis.call('HSET', id, 'thumbjob', job)
+redis.call('HDEL', id, 'thumbjob_reserved_until')
+return 1
+LUA
+}
+
+sub release_page_thumbnail_job ($redis, $id, $job_id, $token = undef) {
+    return evalsha_cached($redis, 'release_page_thumbnails', <<'LUA', $id, $job_id, $token // '');
+local id, job, token = unpack(ARGV)
+local owner = redis.call('HGET', id, 'thumbjob_token')
+if token ~= '' then
+    if owner ~= token then return 0 end
+elseif owner or redis.call('HGET', id, 'thumbjob') ~= job then
+    return 0
+end
+return redis.call('HDEL', id, 'thumbjob', 'thumbjob_token', 'thumbjob_reserved_until')
+LUA
 }
 
 sub _thumbnail_format {
@@ -250,13 +273,7 @@ sub _page_mime ($format) {
 }
 
 sub _render_thumbnail_file ( $self, $thumbname, $format ) {
-    $self->res->headers->cache_control('public, max-age=2592000, immutable');
-    $self->res->headers->header('Vary', 'Accept');
-    $self->render_file(
-        filepath            => $thumbname,
-        content_disposition => "inline",
-        content_type        => _thumbnail_mime($format)
-    );
+    return render_thumbnail_file($self, $thumbname, _thumbnail_mime($format));
 }
 
 sub _single_thumbnail_lock_key ( $id, $page, $format ) {
@@ -333,7 +350,7 @@ sub serve_thumbnail {
     my $thumbname;
     for my $fmt (@accept_formats) {
         my $candidate = "$thumbbase.$fmt";
-        if ( -e $candidate ) {
+        if ( -s $candidate ) {
             $thumbname = $candidate;
             last;
         }
@@ -347,6 +364,7 @@ sub serve_thumbnail {
             # one of that archive's pages instead of accepting arbitrary keys.
             my $archive_redis = LANraragi::Model::Config->get_redis;
             my $exists        = $archive_redis->exists($id);
+            my $bulk_job = $exists ? $archive_redis->hget($id, 'thumbjob') : undef;
             my $pagecount     = $exists ? ( $archive_redis->hget( $id, "pagecount" ) // 0 ) : 0;
             $archive_redis->quit;
 
@@ -367,7 +385,10 @@ sub serve_thumbnail {
             # duplicate misses for the same page/format while the job is active.
             my $format   = _thumbnail_format();
             my $lock_key = _single_thumbnail_lock_key( $id, $page, $format );
-            my $job_id   = _queue_single_thumbnail_job( $self, $lock_key, thumbnail_task => [ $thumbdir, $id, $page ] );
+            my $job_id = $page > 0 && _is_active_minion_job($self, $bulk_job) ? $bulk_job
+                : _queue_single_thumbnail_job($self, $lock_key, thumbnail_task => [ $thumbdir, $id, $page ]);
+            $self->res->headers->cache_control('no-store');
+            $self->res->headers->header('Retry-After', '1');
             $self->render(
                 openapi => {
                     operation => "serve_thumbnail",
@@ -399,6 +420,7 @@ sub get_page_data ( $id, $path, $metrics = undef, $generation = undef ) {
         my $extract_start = [gettimeofday];
         $content = extract_single_file( $archive, $path );
         $metrics->{extract_seconds} = tv_interval($extract_start) if defined $metrics;
+        die "Requested image is missing or empty\n" unless defined($content) && length($content);
         put( $cachekey, $content, $generation );
     } else {
         $metrics->{cache_status} = "hit" if defined $metrics;
@@ -408,6 +430,7 @@ sub get_page_data ( $id, $path, $metrics = undef, $generation = undef ) {
 }
 
 sub _content_cache_path ( $archive, $path ) {
+    $path = encode_utf8($path) if utf8::is_utf8($path);
     return $path unless is_cbw($archive);
     return cbw_content_digest($archive) . "/$path";
 }
@@ -451,9 +474,11 @@ sub _bump_archive_path_cache_generation {
     return unless $path;
 
     my ( $sec, $usec ) = gettimeofday;
-    open( my $fh, '>', $path ) or return;
+    my $tmp = "$path.$$.$usec.tmp";
+    open( my $fh, '>', $tmp ) or return;
     print {$fh} "$sec.$usec.$$";
-    close $fh;
+    close $fh or do { unlink $tmp; return; };
+    rename( $tmp, $path ) or unlink $tmp;
 }
 
 sub _sync_archive_path_cache_generation {
@@ -517,72 +542,111 @@ sub serve_page {
     my ( $n, $p, $file_ext ) = fileparse( $path, qr/\.[^.]*/ );
     my $format = substr( $file_ext, 1 ) || "jpg";
     my $archive = eval { _resolve_archive_path($id) };
-    my $is_cbw_page = defined($archive) && is_cbw($archive);
-    my $cache_path = $is_cbw_page ? _content_cache_path( $archive, $path ) : $path;
+    return $self->render(status => 404, text => 'Archive not found.') unless defined($archive) && length($archive);
+    my $is_cbw_page = is_cbw($archive);
+    my $cache_path = _content_cache_path($archive, $path);
 
-    my $resize = LANraragi::Model::Config->enable_resize;
+    my $size = $self->req->param('size') // '';
+    return $self->render(status => 400, text => 'Unsupported display size.')
+        if length($size) && $size !~ /^(1280|1920|2560|3200|4096)$/;
+    my $original = ($self->req->param('original') // '') eq 'true';
+    $size = 0 if $original;
+    my $resize = !$original && (LANraragi::Model::Config->enable_resize || $size);
     my $threshold = $resize ? LANraragi::Model::Config->get_threshold : undef;
-    my $quality = $resize ? LANraragi::Model::Config->get_readquality : undef;
+    my $quality = $resize ? (LANraragi::Model::Config->enable_resize ? LANraragi::Model::Config->get_readquality : 85) : undef;
+    $quality //= 85;
     my $cachekey = $resize
         ? ($crop_borders ? _crop_resize_cache_key($id, $cache_path, $threshold, $quality)
                          : "resize_page/$id/$cache_path/$threshold/$quality")
-        : _crop_cache_key($id, $cache_path, $format);
+        : ($crop_borders ? _crop_cache_key($id, $cache_path, $format) : "page/$id/$cache_path");
+    $cachekey .= "/display-v1/$size" if $size;
+    # Earlier transformed entries could flatten animations whose member suffix
+    # was uppercase or mislabeled. Do not reuse those variants after this fix.
+    $cachekey .= "/animation-v2" if $resize || $crop_borders;
     $image_metrics{variant} = $resize ? ($crop_borders ? "cropped_resized" : "resized")
                                      : ($crop_borders ? "cropped" : "original");
 
     my $failed = sub ($error) {
+        return unless $self->tx && !$self->tx->is_finished;
         $logger->warn("Image processing failed: $error");
         $self->render(status => 503, text => "Image processing failed. Retry shortly.");
     };
     my $render = sub ($result) {
+        # A cancelled reader preload may finish after its HTTP transaction is
+        # gone. Keep shared work/cache alive without rendering to that client.
+        return unless $self->tx && !$self->tx->is_finished;
         return $failed->("Archive content changed during image request") unless is_current_generation($id, $generation);
         my $content = $result->{content};
-        $self->res->headers->cache_control('private, max-age=3600, immutable');
+        my $etag = '"' . sha256_hex($content) . '"';
+        $self->res->headers->cache_control('private, no-cache');
+        $self->res->headers->etag($etag);
+        return $self->rendered(304) if ($self->req->headers->if_none_match // '') eq $etag;
         LANraragi::Model::Metrics::record_image_serving_metrics(
             %image_metrics, %{ $result->{metrics} // {} },
             duration_seconds => tv_interval($serving_start), bytes => length($content)
         );
-        my $mime = $is_cbw_page ? detect_cbw_image($content)->{mime}
-                               : ($resize ? 'image/jpeg' : _page_mime(substr($file_ext, 1)));
-        $self->render_file(data => $content, content_disposition => 'inline', content_type => $mime);
+        my $mime = image_mime($content, $format);
+        $self->render_file(data => $content, content_disposition => 'inline', content_type => $mime,
+            filename => $n . $file_ext);
     };
-
-    if (!$resize && !$crop_borders) {
-        my %metrics;
-        my $content = eval { get_page_data($id, $path, \%metrics, $generation) };
-        return $failed->($@) if $@;
-        return $render->({content => $content, metrics => \%metrics});
-    }
 
     # Cache hits render immediately. Misses share a variant-specific subprocess
     # and cross-worker file lease, without sleeping in the web event loop.
     my $lookup = sub {
         my $content = fetch($cachekey, $generation);
-        if (!defined $content && !$resize && defined fetch(_crop_nocrop_cache_key($id, $cache_path), $generation)) {
+        if (!defined $content && $crop_borders && !$resize && defined fetch(_crop_nocrop_cache_key($id, $cache_path), $generation)) {
             $content = fetch("page/$id/$cache_path", $generation);
         }
         return defined $content ? {content => $content, metrics => {cache_status => 'hit'}} : undef;
     };
-    if (my $cached = $lookup->()) { return $render->($cached); }
+    my $cached = eval { $lookup->() };
+    return $failed->($@) if $@;
+    if ($cached) { return $render->($cached); }
     $self->render_later;
-    return LANraragi::Utils::ImagePipeline::run_p("$cachekey/generation/$generation", $lookup, sub {
-        my %metrics = (cache_status => 'miss');
-        my %page_metrics;
-        my $content = get_page_data($id, $path, \%page_metrics, $generation);
-        my $source_format = $is_cbw_page ? detect_cbw_image($content)->{format} : $format;
-        my $cropped = 0;
-        if ($crop_borders) {
-            ($content, $cropped) = _apply_border_crop($id, $cache_path, $source_format, $content, \%metrics, $generation);
-        }
-        if ($resize) {
-            my $started = [gettimeofday];
-            $content = LANraragi::Model::Reader::resize_image($content, $quality, $threshold);
-            $metrics{resize_seconds} = tv_interval($started);
-        }
-        $metrics{extract_seconds} = $page_metrics{extract_seconds} // 0;
-        put($cachekey, $content, $generation) if $resize || $cropped;
-        return {content => $content, metrics => \%metrics};
-    })->then($render)->catch($failed);
+    my $job = {id => $id, path => $path, generation => $generation, cache_path => $cache_path,
+        cachekey => $cachekey, crop => $crop_borders, resize => $resize, size => $size,
+        quality => $quality, threshold => $threshold, format => $format, cbw => $is_cbw_page};
+    return LANraragi::Utils::ImagePipeline::run_p("$cachekey/generation/$generation", $lookup,
+        sub { compute_page($job) }, $job)->then($render)->catch($failed);
+}
+
+# Runs only in the fresh image interpreter on production cache misses.
+sub compute_page ($job) {
+    my ($id, $generation) = @$job{qw(id generation)};
+    my %metrics = (cache_status => 'miss');
+    my %page_metrics;
+    my $content = get_page_data($id, $job->{path}, \%page_metrics, $generation);
+    die "Requested image is missing or empty\n" unless defined($content) && length($content);
+    my $source_format = lc($job->{cbw} ? detect_cbw_image($content)->{format} : $job->{format});
+    my $animated = $content =~ /\AGIF8[79]a/s
+        || (substr($content, 0, 8) eq "\x89PNG\r\n\x1a\n" && $content =~ /acTL/s)
+        || (substr($content, 0, 4) eq 'RIFF' && substr($content, 8, 4) eq 'WEBP' && substr($content, 12, 4) eq 'VP8X'
+            && (ord(substr($content, 20, 1)) & 2));
+    my $cropped = 0;
+    if ($job->{crop} && !$animated) {
+        my $fused_resize = ( $job->{resize} && ( $job->{size} // 0 ) > 0 )
+          ? { size => $job->{size}, quality => $job->{quality} }
+          : undef;
+        ($content, $cropped) = _apply_border_crop($id, $job->{cache_path}, $source_format,
+            $content, \%metrics, $generation, $fused_resize);
+    }
+    if ($job->{resize} && !$animated && !delete $metrics{crop_fused_resize}) {
+        my $started = [gettimeofday];
+        $content = LANraragi::Model::Reader::resize_image($content, $job->{quality}, $job->{threshold}, $job->{size});
+        $metrics{resize_seconds} = tv_interval($started);
+    }
+    $metrics{extract_seconds} = $page_metrics{extract_seconds} // 0;
+    die "Archive content changed during image request\n" unless is_current_generation($id, $generation);
+    put($job->{cachekey}, $content, $generation) if $job->{resize} || $cropped;
+    return {content => $content, metrics => \%metrics};
+}
+
+sub image_mime ($content, $format) {
+    return 'image/jpeg' if substr($content, 0, 2) eq "\xff\xd8";
+    return 'image/png' if substr($content, 0, 8) eq "\x89PNG\r\n\x1a\n";
+    return 'image/gif' if $content =~ /\AGIF8[79]a/s;
+    return 'image/webp' if substr($content, 0, 4) eq 'RIFF' && substr($content, 8, 4) eq 'WEBP';
+    return _page_mime($format);
 }
 
 sub update_metadata {
@@ -663,12 +727,85 @@ sub remove_toc_entry {
     return "";
 }
 
-# Deletes the archive with the given id from redis, and the matching archive file/thumbnail.
+# Delete the selected physical file. Keep the archive when another mapped copy survives.
 sub delete_archive ( $id, $options = undef ) {
     $options //= {};
 
     my $redis    = LANraragi::Model::Config->get_redis;
     my $filename = get_archive_path( $redis, $id );
+    my $had_file = defined $filename && -e $filename;
+    my $redis_config;
+    my @mapped_paths;
+    unless ( $options->{preserve_file} ) {
+        $redis_config = LANraragi::Model::Config->get_redis_config;
+        my %filemap = $redis_config->hgetall("LRR_FILEMAP");
+        @mapped_paths = grep { $filemap{$_} eq $id } keys %filemap;
+        my @survivors = sort grep { $_ ne ($filename // '') && -f $_ } @mapped_paths;
+        # A stale mapping must never connect this ID to different contents.
+        for my $path (@survivors) {
+            my $prefix_id = LANraragi::Utils::Database::compute_id($path);
+            die "Archive file mapping changed; rescan the library before deleting.\n"
+                unless LANraragi::Utils::Database::resolve_archive_id(
+                    $path, $prefix_id, $redis, { mapped_id => $id }
+                ) eq $id;
+        }
+        if ( defined $filename && -e $filename ) {
+            my $owner = $filemap{$filename};
+            die "Archive file mapping changed; rescan the library before deleting.\n"
+                if defined $owner && $owner ne $id;
+        }
+        if (@survivors) {
+            my $survivor = $survivors[0];
+            my ( $name ) = fileparse( $survivor, qr/\.[^.]*/ );
+            my @previous = $redis->hmget( $id, qw(file name arcsize) );
+            # Publish a valid surviving path before the unlink event can reach
+            # Shinobu. Human metadata and collection memberships remain intact.
+            $redis->hset( $id, file => $survivor, name => redis_encode($name), arcsize => -s $survivor );
+            invalidate_archive_path_cache($id);
+            clear_by_id($id);
+            if ( defined $filename && -e $filename && !unlink_path($filename) ) {
+                for my $i ( 0 .. 2 ) {
+                    my $field = (qw(file name arcsize))[$i];
+                    defined $previous[$i] ? $redis->hset($id, $field, $previous[$i]) : $redis->hdel($id, $field);
+                }
+                invalidate_archive_path_cache($id);
+                clear_by_id($id);
+                $redis_config->quit;
+                $redis->quit;
+                return "0";
+            }
+            $redis->hdel( $id, qw(pagefiles pagecount thumbhash) );
+            LANraragi::Utils::PageSide::clear_first_spread_start_detection($redis, $id);
+            LANraragi::Model::Dedup::CoverIndex::invalidate_cover_dedup_signals($redis, $redis_config, $id);
+            for my $path (@mapped_paths) {
+                next if -e $path;
+                $redis_config->hdel("LRR_FILEMAP", $path);
+                $redis_config->hdel("LRR_FILEMAP_PENDING", $path);
+            }
+            # Missing derived data is safe to rebuild from the surviving path;
+            # never drop its archive hash if recalculation fails.
+            LANraragi::Utils::Database::add_pagecount($redis, $id);
+            my $thumbdir = LANraragi::Model::Config->get_thumbdir;
+            my $subfolder = substr( $id, 0, 2 );
+            unlink "$thumbdir/$subfolder/$id.$_" for qw(jpg jxl avif);
+            remove_tree("$thumbdir/$subfolder/$id/");
+            invalidate_cache();
+            $redis_config->quit;
+            $redis->quit;
+            return $filename // $survivor;
+        }
+        # Unlink failure must leave all metadata and indexes available for retry.
+        if ( defined $filename && -e $filename && !unlink_path($filename) ) {
+            $redis_config->quit;
+            $redis->quit;
+            return "0";
+        }
+        for my $path (@mapped_paths) {
+            $redis_config->hdel("LRR_FILEMAP", $path);
+            $redis_config->hdel("LRR_FILEMAP_PENDING", $path);
+        }
+        $redis_config->quit;
+    }
     my $oldtags  = $redis->hget( $id, "tags" );
     $oldtags = redis_decode($oldtags);
 
@@ -677,34 +814,28 @@ sub delete_archive ( $id, $options = undef ) {
     $oldtitle = trim_CRLF($oldtitle);
     $oldtitle = redis_encode($oldtitle);
 
-    # Remove from tanks/collections
+    # Retire the ID before scanning any collection. Membership commits check
+    # this fence in the archive DB. Retrying deletion can finish a partial cleanup.
+    $redis->sadd( "LRR_DELETING", $id );
     foreach my $tank_id ( LANraragi::Model::Tankoubon::get_tankoubons_containing_archive($id) ) {
         LANraragi::Model::Tankoubon::remove_from_tankoubon( $tank_id, $id );
     }
+    require LANraragi::Model::Category;
+    LANraragi::Model::Category::remove_deleted_member($redis, $id);
 
-    foreach my $cat ( LANraragi::Model::Category::get_categories_containing_archive($id) ) {
-        my $catid = %{$cat}{"id"};
-        LANraragi::Model::Category::remove_from_category( $catid, $id );
+    my $stamps = $redis->hget($id, "stamps");
+    my $keys = defined $stamps ? eval { decode_json($stamps) } : [];
+    # Historical collisions can point at another archive's stamp. Delete only
+    # records currently owned by the archive being retired.
+    for my $stamp (ref $keys eq 'ARRAY' ? @$keys : ()) {
+        next unless defined $stamp && $stamp =~ /^STAMPS_\d+_\d+$/;
+        $redis->del($stamp) if ($redis->hget($stamp, 'archive_id') // '') eq $id;
     }
-
+    $redis->multi;
     $redis->srem( "LRR_ALL_ARCHIVES", $id );
-
-    # Remove Stamps
-    my $stamps    = $redis->hget( $id, "stamps" );
-    my @stamps;
-
-    if ( $redis->hexists( $id, "stamps" )) {
-        eval { @stamps = @{ decode_json($stamps) } };
-        if ($@) {
-            die;
-        }
-        foreach my $stamp ( @stamps ) {
-            $redis->del($stamp);
-        }
-    } else {
-        # Stamps attribute was not set, do nothing.
-    }
     $redis->del($id);
+    $redis->srem( "LRR_DELETING", $id );
+    $redis->exec;
     $redis->quit();
 
     # Drop the per-worker id->path memo so a future re-added archive at the
@@ -731,9 +862,9 @@ sub delete_archive ( $id, $options = undef ) {
 
     invalidate_cache();
 
-    if ( -e $filename || $options->{preserve_file} ) {
+    if ( defined $filename ) {
         # Upload replacement has already installed the new bytes at this path.
-        my $status = $options->{preserve_file} ? 1 : unlink_path($filename);
+        my $status = $options->{preserve_file} || $had_file;
 
         my $thumbdir  = LANraragi::Model::Config->get_thumbdir;
         my $subfolder = substr( $id, 0, 2 );

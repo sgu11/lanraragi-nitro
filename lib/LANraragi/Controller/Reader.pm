@@ -5,6 +5,7 @@ use Mojo::URL;
 use Encode;
 use URI::Escape;
 use Storable qw(thaw);
+use LANraragi::Model::Reader;
 
 use LANraragi::Utils::Generic qw(generate_themes_header);
 use LANraragi::Utils::Redis   qw(redis_decode);
@@ -23,7 +24,7 @@ sub index {
 
         # Allow adding to static categories
         my @categories     = LANraragi::Model::Category->get_static_category_list;
-        my @arc_categories = LANraragi::Model::Category::get_categories_containing_archive( $self->req->param('id') );
+        my @arc_categories = LANraragi::Model::Category::get_categories_containing_archive( $id, \@categories );
 
         # Get query string from referrer URL, if there's one
         my $referrer = $self->req->headers->referrer;
@@ -73,10 +74,11 @@ sub _first_page_url {
         if ( defined $cached && length $cached ) {
             my $list = thaw($cached);
             if ( ref $list eq 'ARRAY' && @$list ) {
+                my $revision = uri_escape(LANraragi::Model::Reader::page_revision($id));
                 my $imgpath = redis_decode( $list->[0] );
                 $imgpath = uri_escape_utf8($imgpath);
                 $imgpath =~ s!%2F!/!g;
-                $url = $self->url_for("/api/archives/$id/page?path=$imgpath")->path_query;
+                $url = $self->url_for("/api/archives/$id/page?path=$imgpath&v=$revision")->path_query;
             }
         }
     };

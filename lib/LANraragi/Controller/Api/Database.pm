@@ -50,6 +50,17 @@ sub download_backup {
 
     my $info = $job->info;
 
+    if ( ( $info->{task} // '' ) ne 'backup_json' ) {
+        return $self->render(
+            openapi => {
+                operation => "download_backup",
+                success   => 0,
+                error     => "Job is not a backup task"
+            },
+            status => 400
+        );
+    }
+
     if ( $info->{state} ne "finished" ) {
         return $self->render(
             openapi => {
@@ -117,7 +128,8 @@ sub queue_restore {
         );
     }
 
-    if ( $file->headers->content_type ne "application/json" ) {
+    my $content_type = $file->headers->content_type // "";
+    if ( $content_type !~ m{\Aapplication/json(?:\s*;|\z)}i ) {
         return $self->render(
             openapi => {
                 operation => "queue_restore",
@@ -132,7 +144,7 @@ sub queue_restore {
     my $json_data = $file->slurp;
 
     # Enqueue restore_backup Minion job
-    my $jobid = $self->minion->enqueue( restore_backup => [$json_data] => { priority => 0 } );
+    my $jobid = $self->minion->enqueue( restore_backup => [$json_data] => { priority => 0, attempts => 3 } );
 
     $self->render(
         openapi => {
@@ -191,18 +203,27 @@ sub clear_new_all {
     my $redis        = $self->LRR_CONF->get_redis;
     my $redis_search = $self->LRR_CONF->get_redis_search;
 
-    # Archive IDs via maintained LRR_ALL_ARCHIVES set (B.3).
-    my @keys = LANraragi::Utils::Database::all_archive_ids($redis);
+    # Prefer the maintained LRR_NEW set so we only update archives that are actually new;
+    # fall back to all archives if LRR_NEW is absent/empty while archives exist.
+    my @keys = $redis_search->smembers("LRR_NEW");
+    @keys = LANraragi::Utils::Database::all_archive_ids($redis) unless @keys;
 
-    foreach my $idall (@keys) {
-        $redis->hset( $idall, "isnew", "false" );
+    my $batch_size = 256;
+    for ( my $i = 0; $i < @keys; $i += $batch_size ) {
+        my $end = $i + $batch_size - 1;
+        $end    = $#keys if $end > $#keys;
+        for my $idall ( @keys[ $i .. $end ] ) {
+            $redis->hset( $idall, "isnew", "false", sub { } );
+        }
+        $redis->wait_all_responses;
     }
 
     $redis->quit();
 
-    # Bust isnew cache
+    # Bust isnew set and search cache
     $redis_search->del("LRR_NEW");
     $redis_search->quit();
+    invalidate_cache(0);
 
     render_api_response( $self, "clear_new_all" );
 }

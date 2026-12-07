@@ -22,7 +22,8 @@ sub index {
 
     $redis->quit();
 
-    my @idlist = LANraragi::Model::Archive::generate_archive_list;
+    my @idlist = sort { lc( $a->{title} // '' ) cmp lc( $b->{title} // '' ) }
+      LANraragi::Model::Archive::generate_archive_list;
     #Parse the archive list and build <li> elements accordingly.
     my $arclist = "";
 
@@ -38,6 +39,7 @@ sub index {
 
     # Build tank list
     my ( $total, $filtered, @tanks ) = LANraragi::Model::Tankoubon::get_tankoubon_list(-1);
+    @tanks = sort { lc( $a->{name} // '' ) cmp lc( $b->{name} // '' ) } @tanks;
     my $tanklist = "";
 
     foreach my $tank (@tanks) {

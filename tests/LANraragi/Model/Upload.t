@@ -44,6 +44,7 @@ local *LANraragi::Model::Config::get_redis = sub { return $archive_redis };
 local *LANraragi::Model::Config::get_redis_search = sub { return $search_redis };
 local *LANraragi::Model::Config::get_redis_config = sub { return $config_redis };
 local *LANraragi::Model::Config::get_replacedupe = sub { return 0 };
+local *LANraragi::Model::Upload::resolve_archive_id = sub { $_[1] };
 local *LANraragi::Model::Upload::move_path = sub { $! = 13; return 0 };
 local *LANraragi::Model::Upload::add_archive_to_redis = sub { $added++; return 'unexpected' };
 

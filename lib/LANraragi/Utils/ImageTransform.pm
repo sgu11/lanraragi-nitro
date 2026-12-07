@@ -73,30 +73,48 @@ sub _crop_area_savings_ratio ( $content, $cropped ) {
     return 1 - ( $cropped_area / $original_area );
 }
 
-sub _apply_border_crop ( $id, $path, $format, $content, $metrics = undef, $generation = undef ) {
+sub _apply_border_crop ( $id, $path, $format, $content, $metrics = undef, $generation = undef, $resize_opts = undef ) {
     my $nocrop_key = _crop_nocrop_cache_key( $id, $path );
     if ( defined fetch($nocrop_key, $generation) ) {
         $metrics->{cache_status} = "nocrop" if defined $metrics;
         return ( $content, 0 );
     }
 
+    my %crop_meta;
     my $crop_start = [gettimeofday];
-    my $cropped = crop_blank_borders( $content, $format );
+    my $cropped = crop_blank_borders(
+        $content, $format,
+        {
+            min_area_savings => CROP_MIN_AREA_SAVINGS_RATIO,
+            meta             => \%crop_meta,
+            ( $resize_opts ? ( resize => $resize_opts ) : () ),
+        }
+    );
     $metrics->{crop_seconds} = tv_interval($crop_start) if defined $metrics;
 
+    if ( $crop_meta{below_min_savings} ) {
+        put( $nocrop_key, "1", $generation );
+        $metrics->{cache_status}      = "nocrop_area" if defined $metrics;
+        $metrics->{crop_dims_seconds} = 0             if defined $metrics;
+        return ( $content, 0 );
+    }
+
     if ( defined $cropped && length($cropped) ) {
-        # Time the dimension-probe separately from the detector so the Phase 0
-        # metrics can tell detector cost (crop_blank_borders) from the
-        # _crop_area_savings_ratio double-decode cost (CROP-3). Today this is
-        # two full-resolution libvips decodes just to read width/height.
-        my $dims_start = [gettimeofday];
-        my $area_savings = _crop_area_savings_ratio( $content, $cropped );
-        $metrics->{crop_dims_seconds} = tv_interval($dims_start) if defined $metrics;
+        my $area_savings;
+        if ( defined $crop_meta{area_savings} ) {
+            $area_savings = $crop_meta{area_savings};
+            $metrics->{crop_dims_seconds} = 0 if defined $metrics;
+        } else {
+            my $dims_start = [gettimeofday];
+            $area_savings = _crop_area_savings_ratio( $content, $cropped );
+            $metrics->{crop_dims_seconds} = tv_interval($dims_start) if defined $metrics;
+        }
         if ( $area_savings < CROP_MIN_AREA_SAVINGS_RATIO ) {
             put( $nocrop_key, "1", $generation );
             $metrics->{cache_status} = "nocrop_area" if defined $metrics;
             return ( $content, 0 );
         }
+        $metrics->{crop_fused_resize} = 1 if defined $metrics && $crop_meta{resized};
         return ( $cropped, 1 );
     }
 

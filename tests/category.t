@@ -1,30 +1,24 @@
 use strict;
 use warnings;
 use utf8;
-use Cwd;
-
-use Mojo::Base 'Mojolicious';
-
 use Test::More;
-use Test::Mojo;
-use Test::MockObject;
-use Mojo::JSON qw(decode_json);
-use Data::Dumper;
-
 use LANraragi::Model::Category;
-use LANraragi::Model::Tankoubon;
 use LANraragi::Model::Config;
-use LANraragi::Model::Stats;
 
-# Mock Redis
-my $cwd = getcwd;
-require $cwd . "/tests/mocks.pl";
-setup_redis_mock();
+require './tests/redis_test_server.pl';
+my ($redis, $guard) = start_test_redis();
+my $search = Redis->new(sock => "$guard->{dir}/redis.sock");
+$search->select(3);
+no warnings 'redefine';
+local *Redis::quit = sub {};
+local *LANraragi::Model::Config::get_redis = sub { $redis };
+local *LANraragi::Model::Config::get_redis_search = sub { $search };
 
-my $redis = LANraragi::Model::Config->get_redis;
-
-# Build search hashes
-LANraragi::Model::Stats::build_stat_hashes();
+$redis->hmset('SET_1589141306', archives => '[]', name => 'Segata Sanshiro', pinned => 1, search => '');
+$redis->hmset('SET_1589138380', archives => '[]', name => 'AMERICA ONRY', pinned => 0, search => 'American');
+$redis->hset('e69e43e1355267f7d32a4f9b7f2fe108d2401ebf', title => 'An archive');
+$redis->zadd('TANK_1589141306', 0, 'name_Hello');
+$redis->zadd('TANK_1589138380', 0, 'name_World');
 
 #################################
 # Category API Tests

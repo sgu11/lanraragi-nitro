@@ -271,10 +271,10 @@ sub search_uncached ( $category_id, $filter, $sortkey, $sortorder, $newonly, $un
             } else {
 
                 # For exact tag searches, just check if an index for it exists
-                if ( $isexact && $redis->exists("INDEX_$tag") ) {
+                if ($isexact) {
 
                     # Get the list of IDs for this tag
-                    @ids = $redis->smembers("INDEX_$tag");
+                    @ids = $redis->smembers("INDEX_$tag") if $redis->exists("INDEX_$tag");
                     $logger->debug( "Found tag index for $tag, containing " . scalar @ids . " IDs" );
                 } else {
 
@@ -644,16 +644,23 @@ sub sort_results ( $sortkey, $sortorder, @filtered ) {
         return cjson.encode(result)
 LUA
 
-        my $data = eval { decode_json( evalsha_cached( $redis, "lastread_sort", $script, @filtered ) ) };
-        if ($@) {
-            $logger->debug("Lua unavailable or failed for lastread sort, falling back to per-ID queries. ($@)");
-            _fallback_lastread( $redis, \%tmpfilter, @filtered );
-        } else {
-
-            # Convert the results into a hash table
-            foreach my $item (@$data) {
-                $tmpfilter{ $item->[0] } = $item->[1];
+        my $lua_ok = eval {
+            my $chunk_size = 512;
+            for ( my $i = 0; $i < @filtered; $i += $chunk_size ) {
+                my $end   = $i + $chunk_size - 1;
+                $end      = $#filtered if $end > $#filtered;
+                my @chunk = @filtered[ $i .. $end ];
+                my $data  = decode_json( evalsha_cached( $redis, "lastread_sort", $script, @chunk ) );
+                foreach my $item (@$data) {
+                    $tmpfilter{ $item->[0] } = $item->[1];
+                }
             }
+            1;
+        };
+        if ( !$lua_ok ) {
+            $logger->debug("Lua unavailable or failed for lastread sort, falling back to per-ID queries. ($@)");
+            %tmpfilter = ();
+            _fallback_lastread( $redis, \%tmpfilter, @filtered );
         }
 
         # Sorting remains done in Perl -- Invert sort order for lastreadtime, biggest timestamps come first
@@ -698,20 +705,29 @@ LUA
 LUA
 
         # Treat user-controlled sort namespaces as literals (ReDoS / unintended match).
-        my $re   = qr/\Q$sortkey\E/;
-        my $data = eval { decode_json( evalsha_cached( $redis, "tag_sort", $script, @filtered ) ) };
-        if ($@) {
-            $logger->debug("Lua unavailable or failed for tag sort, falling back to per-ID queries. ($@)");
-            _fallback_tags( $redis, \%tmpfilter, $re, @filtered );
-        } else {
-            foreach my $item (@$data) {
-                my $id   = $item->[0];
-                my $tags = $item->[1];
+        my $re     = qr/\Q$sortkey\E/;
+        my $lua_ok = eval {
+            my $chunk_size = 512;
+            for ( my $i = 0; $i < @filtered; $i += $chunk_size ) {
+                my $end   = $i + $chunk_size - 1;
+                $end      = $#filtered if $end > $#filtered;
+                my @chunk = @filtered[ $i .. $end ];
+                my $data  = decode_json( evalsha_cached( $redis, "tag_sort", $script, @chunk ) );
+                foreach my $item (@$data) {
+                    my $id   = $item->[0];
+                    my $tags = $item->[1];
 
-                # Find and use the first tag that matches the sortkey/namespace.
-                # (If no tag, defaults to "zzzz")
-                $tmpfilter{$id} = ( $tags =~ m/.*${re}:(.*?)(\,.*|$)/ ) ? $1 : "zzzz";
+                    # Find and use the first tag that matches the sortkey/namespace.
+                    # (If no tag, defaults to "zzzz")
+                    $tmpfilter{$id} = ( $tags =~ m/.*${re}:(.*?)(\,.*|$)/ ) ? $1 : "zzzz";
+                }
             }
+            1;
+        };
+        if ( !$lua_ok ) {
+            $logger->debug("Lua unavailable or failed for tag sort, falling back to per-ID queries. ($@)");
+            %tmpfilter = ();
+            _fallback_tags( $redis, \%tmpfilter, $re, @filtered );
         }
 
         # If this is a date_added/timestamp sort, we need to have the same behavior here

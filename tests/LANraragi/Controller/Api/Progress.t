@@ -3,14 +3,6 @@ use warnings;
 use utf8;
 
 use Test::More;
-use Cwd qw(getcwd);
-
-BEGIN {
-    my $cwd = getcwd;
-    require "$cwd/tests/mocks.pl";
-    setup_redis_mock();
-}
-
 use LANraragi::Controller::Api::Archive;
 use LANraragi::Controller::Api::Tankoubon;
 
@@ -32,39 +24,6 @@ package FakeProgressRequest {
     sub param {
         my ( $self, $name ) = @_;
         return $self->{params}{$name};
-    }
-}
-
-package FakeProgressRedis {
-    sub new {
-        my ( $class, %args ) = @_;
-        return bless {
-            hashes => $args{hashes} || {},
-            increments => {},
-            quits => 0,
-        }, $class;
-    }
-
-    sub hget {
-        my ( $self, $key, $field ) = @_;
-        return $self->{hashes}{$key}{$field};
-    }
-
-    sub hset {
-        my ( $self, $key, $field, $value ) = @_;
-        $self->{hashes}{$key}{$field} = $value;
-        return 1;
-    }
-
-    sub incr {
-        my ( $self, $key ) = @_;
-        return ++$self->{increments}{$key};
-    }
-
-    sub quit {
-        my ($self) = @_;
-        $self->{quits}++;
-        return 1;
     }
 }
 
@@ -132,12 +91,12 @@ note("Archive progress controller persists zero, accepts positive pages, and rej
         return $callback->();
     };
 
-    my $archive_redis = FakeProgressRedis->new(
-        hashes => {
-            $archive_id => { pagecount => 12, progress => 7 },
-        },
-    );
-    my $config_redis = FakeProgressRedis->new;
+    require './tests/redis_test_server.pl';
+    my ($archive_redis, $guard) = start_test_redis();
+    my $config_redis = Redis->new(sock => "$guard->{dir}/redis.sock");
+    $config_redis->select(2);
+    local *Redis::quit = sub {};
+    $archive_redis->hset($archive_id, pagecount => 12, progress => 7);
     my $config        = FakeProgressConfig->new( redis => $archive_redis, redis_cfg => $config_redis );
 
     my $zero = FakeProgressController->new(
@@ -145,7 +104,7 @@ note("Archive progress controller persists zero, accepts positive pages, and rej
         stash  => { id => $archive_id, page => 0 },
     );
     LANraragi::Controller::Api::Archive::update_progress($zero);
-    is( $archive_redis->{hashes}{$archive_id}{progress}, 0, "archive page 0 is persisted" );
+    is( $archive_redis->hget($archive_id, 'progress'), 0, "archive page 0 is persisted" );
     is( controller_response($zero)->{page}, 0, "archive page 0 is returned" );
     is( controller_response($zero)->{success}, 1, "archive page 0 succeeds" );
 
@@ -154,7 +113,7 @@ note("Archive progress controller persists zero, accepts positive pages, and rej
         stash  => { id => $archive_id, page => 5 },
     );
     LANraragi::Controller::Api::Archive::update_progress($positive);
-    is( $archive_redis->{hashes}{$archive_id}{progress}, 5, "archive positive page is persisted" );
+    is( $archive_redis->hget($archive_id, 'progress'), 5, "archive positive page is persisted" );
     is( controller_response($positive)->{page}, 5, "archive positive page is returned" );
     is( controller_response($positive)->{success}, 1, "archive positive page succeeds" );
 
@@ -163,10 +122,22 @@ note("Archive progress controller persists zero, accepts positive pages, and rej
         stash  => { id => $archive_id, page => -1 },
     );
     LANraragi::Controller::Api::Archive::update_progress($negative);
-    is( $archive_redis->{hashes}{$archive_id}{progress}, 5, "archive negative page does not overwrite progress" );
+    is( $archive_redis->hget($archive_id, 'progress'), 5, "archive negative page does not overwrite progress" );
     is( controller_response($negative)->{success}, 0, "archive negative page is rejected" );
     is( controller_response($negative)->{error}, "Invalid progress value.", "archive negative page reports validation error" );
     is( $negative->last_render->{status}, 400, "archive negative page returns HTTP 400" );
+    my $lock = \&LANraragi::Controller::Api::Archive::exec_with_lock;
+    local *LANraragi::Controller::Api::Archive::exec_with_lock = sub {
+        $archive_redis->del($archive_id);
+        $lock->(@_);
+    };
+    my $late = FakeProgressController->new(
+        config => $config, stash => {id => $archive_id, page => 5}, params => {force => 1}
+    );
+    LANraragi::Controller::Api::Archive::update_progress($late);
+    is(controller_response($late)->{success}, 0, 'late forced update fails after retirement');
+    ok(!$archive_redis->exists($archive_id), 'late progress cannot recreate a deleted archive');
+    is($config_redis->get('LRR_TOTALPAGESTAT'), 2, 'rejected writes do not increment the counter');
 }
 
 note("Tankoubon progress controller persists zero, accepts positive pages, and rejects negatives");

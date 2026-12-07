@@ -23,6 +23,7 @@ use constant REQUEST_DURATION_BUCKETS => ( 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1,
 my %REQUEST_METRICS_CACHE            = ();
 my $REQUEST_METRICS_LAST_FLUSH       = 0;
 my $REQUEST_METRICS_UPDATE_COUNT     = 0;
+my $REQUEST_METRICS_PID              = $$;
 
 sub _encode_endpoint {
     my ($endpoint) = @_;
@@ -121,13 +122,14 @@ sub get_prometheus_api_metrics {
     push @output, "# TYPE lanraragi_api_duration_seconds histogram";
     push @output, "# UNIT lanraragi_api_duration_seconds seconds";
     push @output, "# HELP lanraragi_api_duration_seconds API request duration histogram";
-    foreach my $labels ( sort keys %{ $aggregated_api_metrics{"lanraragi_api_duration_seconds_bucket"} || {} } ) {
-        push @output, "lanraragi_api_duration_seconds_bucket{$labels} "
-          . $aggregated_api_metrics{"lanraragi_api_duration_seconds_bucket"}{$labels};
-    }
     foreach my $labels ( sort keys %{ $aggregated_api_metrics{"lanraragi_api_requests_total"} || {} } ) {
+        foreach my $upper_bound ( REQUEST_DURATION_BUCKETS ) {
+            my $bucket_labels = qq{$labels,le="$upper_bound"};
+            my $bucket_val    = $aggregated_api_metrics{"lanraragi_api_duration_seconds_bucket"}{$bucket_labels} || 0;
+            push @output, "lanraragi_api_duration_seconds_bucket{$bucket_labels} $bucket_val";
+        }
         my $count = $aggregated_api_metrics{"lanraragi_api_requests_total"}{$labels};
-        my $sum = $aggregated_api_metrics{"lanraragi_api_duration_seconds_total"}{$labels} || 0;
+        my $sum   = $aggregated_api_metrics{"lanraragi_api_duration_seconds_total"}{$labels} || 0;
         push @output, "lanraragi_api_duration_seconds_bucket{$labels,le=\"+Inf\"} $count";
         push @output, "lanraragi_api_duration_seconds_count{$labels} $count";
         push @output, "lanraragi_api_duration_seconds_sum{$labels} $sum";
@@ -524,10 +526,10 @@ sub get_prometheus_stats_metrics {
     my $controller      = shift;
     my @output;
 
-    # Get Redis connection for cache info
-    my $config_redis    = $controller->LRR_CONF->get_redis_config;
-    my $last_clear      = $config_redis->hget("LRR_SEARCHCACHE", "created") || time;
-    $config_redis->quit();
+    # Get Redis connection for cache info (LRR_SEARCHCACHE lives in search DB 3)
+    my $search_redis    = $controller->LRR_CONF->get_redis_search;
+    my $last_clear      = $search_redis->hget("LRR_SEARCHCACHE", "created") || time;
+    $search_redis->quit();
 
     # Get archive and page stats
     my $arc_stat        = LANraragi::Model::Stats::get_archive_count;
@@ -616,6 +618,13 @@ sub collect_request_metrics {
     my $metric_base      = "metrics:worker:$$:v2:${endpoint_encoded}:${method}";
 
     # Update in-process cache
+    if ( $REQUEST_METRICS_PID != $$ ) {
+        %REQUEST_METRICS_CACHE        = ();
+        $REQUEST_METRICS_LAST_FLUSH   = 0;
+        $REQUEST_METRICS_UPDATE_COUNT = 0;
+        $REQUEST_METRICS_PID          = $$;
+    }
+
     my $entry = ( $REQUEST_METRICS_CACHE{$metric_base} ||= {
         count             => 0,
         duration_sum      => 0.0,

@@ -24,7 +24,7 @@ const progressWriteQueue = createProgressWriteQueue({
         }),
 });
 
-async function readAPIResponse(response) {
+async function readAPIResponse(response, { allowFailurePayload = false } = {}) {
     if (response.status === 204) return {};
     let data;
     try {
@@ -33,7 +33,8 @@ async function readAPIResponse(response) {
         if (!response.ok) throw new Error(`HTTP ${response.status}`, { cause: error });
         throw error;
     }
-    if (!response.ok || data?.errors || (data && Object.hasOwn(data, "success") && !data.success)) {
+    const failedPayload = !allowFailurePayload && data && Object.hasOwn(data, "success") && !data.success;
+    if (!response.ok || data?.errors || failedPayload) {
         throw new Error(data?.errors?.[0]?.message || data?.error || data?.message || `HTTP ${response.status}`);
     }
     return data;
@@ -183,7 +184,7 @@ export function checkJobStatus(jobId, useDetail, callback, failureCallback, prog
             if (data.error) throw new Error(data.error);
 
             if (data.state === "failed") {
-                throw new Error(data.result);
+                throw new Error(data.result?.error || data.result || "Job failed.");
             }
 
             if (data.state === "inactive") {
@@ -204,12 +205,15 @@ export function checkJobStatus(jobId, useDetail, callback, failureCallback, prog
                 setTimeout(() => {
                     checkJobStatus(jobId, useDetail, callback, failureCallback, progressCallback);
                 }, 1000);
+                return;
             }
 
             if (data.state === "finished") {
                 // Update UI with info
                 callback(data);
+                return;
             }
+            throw new Error(`Unexpected Minion job state: ${data.state}`);
         })
         .catch((error) => { LRR.showErrorToast(I18N.MinionCheckError, error); failureCallback(error); });
 }
@@ -243,7 +247,7 @@ export function saveFormData(formSelector) {
 }
 
 export function triggerScript(namespace) {
-    const scriptArg = $(`#${namespace}_ARG`).val();
+    const scriptArg = $(`#${namespace}_ARG`).val() ?? "";
     const params = new URLSearchParams({ plugin: namespace, arg: scriptArg });
 
     if (isScriptRunning) {
@@ -382,10 +386,9 @@ export function regenerateThumbnails(force) {
                         draggable: false,
                     });
                 },
-                (error) => {
+                () => {
                     $("#genthumb-button").prop("disabled", false);
                     $("#forcethumb-button").prop("disabled", false);
-                    LRR.showErrorToast(I18N.MinionCheckError, error);
                 },
             );
         },
@@ -414,7 +417,7 @@ export function removeArchiveFromCategory(arcId, catId) {
 export function deleteArchive(arcId, callback = () => {}, { callbackDelayMs = 1500, failureCallback = () => {} } = {}) {
     let endpoint = new LRR.ApiURL(`/api/archives/${arcId}`);
     return fetch(endpoint, { method: "DELETE" })
-        .then(readAPIResponse)
+        .then((response) => readAPIResponse(response, { allowFailurePayload: true }))
         .then((data) => {
             if (!data.success) {
                 LRR.toast({
@@ -453,7 +456,7 @@ export function deleteArchive(arcId, callback = () => {}, { callbackDelayMs = 15
 export function deleteTankoubon(id, callback = () => {}, { callbackDelayMs = 1500, failureCallback = () => {} } = {}) {
     const endpoint = new LRR.ApiURL(`/api/tankoubons/${id}`);
     return fetch(endpoint, { method: "DELETE" })
-        .then(readAPIResponse)
+        .then((response) => readAPIResponse(response, { allowFailurePayload: true }))
         .then((data) => {
             if (!data.success) throw new Error(data.error);
 

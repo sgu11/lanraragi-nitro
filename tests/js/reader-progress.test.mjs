@@ -103,3 +103,28 @@ test("a locked older write yields immediately to a newer pending value", async (
     ]);
     assert.deepEqual(waits, []);
 });
+
+test("a newer write queued during backoff skips the older retry", async () => {
+    const sent = [];
+    let resume;
+    const backoff = new Promise((resolve) => { resume = resolve; });
+    let waiting;
+    const enteredBackoff = new Promise((resolve) => { waiting = resolve; });
+    const queue = createProgressWriteQueue({
+        send: async ({ page }) => {
+            sent.push(page);
+            return { code: page === 9 ? 423 : 200 };
+        },
+        wait: () => {
+            waiting();
+            return backoff;
+        },
+    });
+    const stale = queue.enqueue("archive-1", 9);
+    await enteredBackoff;
+    const final = queue.enqueue("archive-1", 12, { keepalive: true });
+    resume();
+    assert.deepEqual(await stale, { skipped: true });
+    assert.equal((await final).code, 200);
+    assert.deepEqual(sent, [9, 12]);
+});

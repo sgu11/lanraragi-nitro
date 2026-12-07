@@ -15,7 +15,7 @@ test("index title tooltip thumbnails defer network work until hover", async () =
 test("thumbnail cards mark archive images as lazy", async () => {
     const js = await source("public/js/mod/common.js");
 
-    assert.match(js, /loading="lazy" src="\$\{thumbSrc\}"/);
+    assert.match(js, /loading="lazy" data-thumbnail-src="\$\{thumbSrc\}"/);
 });
 
 // Scheduling, direction, pixel budgets and decode reuse are covered by the
@@ -30,7 +30,7 @@ test("reader delegates decoded image placement to the shared slot owner", async 
     const displayDecodedImage = js.slice(displayStart, displayEnd);
     const goToPage = js.slice(goStart, goEnd);
 
-    assert.match(js, /import \{ replaceReaderImages \} from "lrr-reader-display"/);
+    assert.match(js, /import \{[^}]*\breplaceReaderImages\b[^}]*\} from "lrr-reader-display"/);
     assert.match(displayDecodedImage, /replaceReaderImages\(updates,/);
     assert.match(displayDecodedImage, /selector: "#img_doublepage", image: emptyImage/);
     assert.match(goToPage, /const \[decodedImg1, decodedImg2\] = await Promise\.all/);

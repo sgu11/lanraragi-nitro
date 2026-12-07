@@ -6,56 +6,59 @@ use utf8;
 use Encode;
 use LANraragi::Utils::I18N;
 
+sub _resolve_request_langs {
+    my ($c) = @_;
+
+    my @langs;
+    my $forced_language = $c->stash('forced_language');
+
+    if ( $forced_language && $forced_language ne 'auto' ) {
+        push @langs, $forced_language;
+    } else {
+        my $accept_language = $c->req->headers->accept_language;
+        if ($accept_language) {
+            @langs = split /,/, $accept_language;
+            foreach my $lang (@langs) {
+                $lang =~ s/;.*//;
+                $lang =~ s/^\s+|\s+$//g;
+            }
+            @langs = grep { length $_ } @langs;
+        }
+    }
+
+    unless ( grep { $_ eq 'en' } @langs ) {
+        push @langs, 'en';
+    }
+
+    return @langs;
+}
+
+sub _request_i18n_handle {
+    my ($c) = @_;
+    my $cached = $c->stash->{'lrr.i18n_handle'};
+    return $cached if defined $cached;
+
+    my @langs  = _resolve_request_langs($c);
+    my $handle = LANraragi::Utils::I18N->get_handle(@langs);
+    $c->stash->{'lrr.i18n_handle'} = $handle;
+    return $handle;
+}
+
 sub initialize {
     my ($app) = @_;
 
     # Load forced language setting at startup to avoid querying Redis on every request
     my $forced_language = $app->LRR_CONF->get_language;
     $app->defaults( forced_language => $forced_language );
-    
+
     $app->LRR_LOGGER->debug("Forced language setting: $forced_language");
+
+    my $en_handle;
 
     $app->helper(
         lh => sub {
             my ( $c, $key, @args ) = @_;
-            
-            my @langs = ();
-            
-            # Check if there's a forced language setting (loaded at startup)
-            my $forced_language = $c->stash('forced_language');
-            
-            if ( $forced_language && $forced_language ne 'auto' ) {
-                # Use the forced language setting
-                push @langs, $forced_language;
-                $c->LRR_LOGGER->trace( "Using forced language: $forced_language" );
-            } else {
-                # Fall back to Accept-Language header
-                my $accept_language = $c->req->headers->accept_language;
-
-                if ($accept_language) {
-
-                    # An Accept-Language header looks like: Accept-Language zh-TW,zh-CN;q=0.8,fr;q=0.7,fr-FR;q=0.5,en-US;q=0.3,en;q=0.2
-                    # Split the header by commas to get the languages
-                    @langs = split /,/, $accept_language;
-
-                    # For each language, remove the quality value (aka ;q=0.9)
-                    # Browsers usually order the languages by quality already do we don't really need them
-                    foreach my $lang (@langs) {
-                        $lang =~ s/;.*//;    # remove any quality value
-                    }
-
-                    $c->LRR_LOGGER->trace( "Detected languages in order of preference: " . join( ", ", @langs ) );
-                }
-            }
-
-            # Add english to the end of the list if not already present
-            unless ( grep { $_ eq 'en' } @langs ) {
-                push @langs, 'en';
-            }
-
-            my $handle = LANraragi::Utils::I18N->get_handle(@langs);
-
-            $c->LRR_LOGGER->trace( "Key: $key, Args: " . join( ", ", map { defined($_) ? $_ : 'undef' } @args ) );
+            my $handle = _request_i18n_handle($c);
 
             # make sure all args are encoded in UTF-8
             my @encoded_args = map { Encode::encode( 'UTF-8', $_ ) } @args;
@@ -65,7 +68,8 @@ sub initialize {
             eval { $translated = $handle->maketext( $key, @encoded_args ); };
             $error = $@;
             if ($error) {
-                eval { $translated = LANraragi::Utils::I18N->get_handle('en')->maketext( $key, @encoded_args ); };
+                $en_handle //= LANraragi::Utils::I18N->get_handle('en');
+                eval { $translated = $en_handle->maketext( $key, @encoded_args ); };
                 if ($@) {
                     $c->LRR_LOGGER->error("Maketext error: [$error]");
                     return $key;    # Last-ditch fallback
@@ -78,7 +82,6 @@ sub initialize {
                 $translated = Encode::decode_utf8($translated);
             }
 
-            $c->LRR_LOGGER->trace("Translated result: $translated");
             return $translated;
         }
     );

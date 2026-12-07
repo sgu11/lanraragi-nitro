@@ -176,7 +176,7 @@
 				<div class="tag-options" style="text-align:center">
 					<br />
 					<input type='button' style="display:none" id="check-uncheck" value='[% c.lh("Check/Uncheck all") %]' class='stdbtn'>
-					<input type='button' id="start-batch" value='[% c.lh("Start Task") %]' class='stdbtn'>
+					<input type='button' id="start-batch" value='[% c.lh("Start Task") %]' class='stdbtn' disabled>
 				</div>
 
 				<div class="job-status" style="display:none; text-align:center">

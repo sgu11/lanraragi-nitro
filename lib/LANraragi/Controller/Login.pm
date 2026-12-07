@@ -6,11 +6,20 @@ use Redis;
 use LANraragi::Utils::Generic qw(generate_themes_header get_authenticator);
 use LANraragi::Utils::Login   qw(is_logged_in_api);
 
+sub _safe_redirect_target {
+    my $target = shift;
+    return 'index' unless defined $target && length($target);
+    return 'index' if $target =~ /[\r\n\x00\\]/;
+    return $target if $target eq 'index';
+    return $target if $target =~ m{\A/(?!/)};
+    return 'index';
+}
+
 sub check {
     my $self = shift;
 
     my $pw       = $self->req->param('password') || '';
-    my $redirect = $self->req->param('redirect') || 'index';
+    my $redirect = _safe_redirect_target( $self->req->param('redirect') );
 
     #match password we got with the authen hash stored in redis
     my $auth = get_authenticator;
@@ -29,6 +38,7 @@ sub check {
             my $redis = $self->LRR_CONF->get_redis_config;
             $redis->hset( "LRR_CONFIG", "password", $rehash );
             $redis->quit;
+            LANraragi::Model::Config::invalidate_config_cache();
         }
 
         $self->LRR_LOGGER->info( "Successful login attempt from " . $self->tx->remote_address );

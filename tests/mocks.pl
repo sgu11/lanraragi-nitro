@@ -7,13 +7,12 @@ use Data::Dumper;
 use Test::MockObject;
 use Mojo::JSON qw (decode_json);
 
-sub setup_redis_mock {
+sub library_fixture {
 
     # DataModel for searches
     # files are set to package.json since the search engine checks for file existence and I ain't about to mock perl's -e call
     # Switch devmode to 1 for debug output in test
-    my %datamodel =
-      %{ decode_json qq(
+    return decode_json qq(
         {
         "LRR_CONFIG": {
             "pagesize": "100",
@@ -206,8 +205,11 @@ sub setup_redis_mock {
             "position": "0,0",
             "archive_id": "be447b58ea66137c415ee306ee2ac44b308ee484"
         }
-    })
-      };
+    });
+}
+
+sub setup_redis_mock {
+    my %datamodel = %{library_fixture()};
 
     # Mock Redis object which uses the datamodel
     my $redis = Test::MockObject->new();

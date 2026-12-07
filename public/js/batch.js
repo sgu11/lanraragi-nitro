@@ -78,7 +78,7 @@ Batch.showOverride = function () {
     if ($("#override")[0].checked) { $(`.${Batch.currentPlugin}-arg`).show(); }
 };
 
-function renderArchiveList(archives, checked) {
+function renderArchiveList(archives, checked, selection) {
     const fragment = document.createDocumentFragment();
     // Keep the API's order within the checked and unchecked groups.
     for (const archive of archives.filter((row) => checked.has(row.arcid))
@@ -97,8 +97,17 @@ function renderArchiveList(archives, checked) {
         fragment.append(row);
     }
     document.getElementById("archivelist").replaceChildren(fragment);
+    $("#arclist-container").prop("inert", false).show();
     $("#no-archives-msg").toggle(archives.length === 0);
-    $("#start-batch").prop("disabled", archives.length === 0);
+    $("#check-uncheck, #start-batch").prop("disabled", archives.length === 0);
+    if (selection === null) {
+        $("#msm-banner").hide();
+        try {
+            localStorage.removeItem("msmSelection");
+        } catch {
+            // Loading the library remains available when storage is disabled.
+        }
+    }
 }
 
 const archiveLoader = createBatchArchiveLoader({
@@ -106,17 +115,19 @@ const archiveLoader = createBatchArchiveLoader({
     publish: renderArchiveList,
     failed: (error) => LRR.showErrorToast(I18N.ArchiveListLoadFailure, error),
     complete: () => {
-        $("#arclist-container, #check-uncheck").show();
+        $("#arclist-container").attr("aria-busy", "false");
+        $("#check-uncheck").show();
+        $("#batch-reset-selection").prop("disabled", false).attr("aria-busy", "false");
         $("#loading-placeholder").hide();
     },
 });
 
 function beginArchiveLoad() {
-    $("#archivelist").empty();
-    $("#no-archives-msg").show();
-    $("#arclist-container").hide();
-    $("#loading-placeholder").show();
-    $("#start-batch").prop("disabled", true);
+    const list = $("#arclist-container");
+    $("#loading-placeholder").toggle(list.is(":hidden"));
+    list.attr("aria-busy", "true").prop("inert", true);
+    $("#check-uncheck, #start-batch").prop("disabled", true);
+    $("#batch-reset-selection").prop("disabled", true).attr("aria-busy", "true");
 }
 
 Batch.loadSelectionOnly = function (ids) {
@@ -128,12 +139,6 @@ Batch.loadSelectionOnly = function (ids) {
 
 Batch.loadAllArchives = function () {
     beginArchiveLoad();
-    $("#msm-banner").hide();
-    try {
-        localStorage.removeItem("msmSelection");
-    } catch {
-        // Loading the library remains available when storage is disabled.
-    }
     return archiveLoader.load();
 };
 
@@ -170,6 +175,7 @@ Batch.startBatchCheck = function () {
  * This crafts a JSON list to send to the batch tagging websocket service.
  */
 Batch.startBatch = function () {
+    if (document.getElementById("arclist-container").inert) return;
     const arcs = Array.from(document.querySelectorAll("input[name=archive]:checked")).map((item) => item.id);
     if (!arcs.length) return;
     Batch.session?.dispose();

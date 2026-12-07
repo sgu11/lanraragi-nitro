@@ -23,6 +23,7 @@ BEGIN { use_ok('Shinobu'); }
 
 package ShinobuCoverDedupRedis {
     sub new { bless {}, shift }
+    sub exists { 0 }
     sub quit { 1 }
 }
 
@@ -40,13 +41,14 @@ package ShinobuTransactionalRedis {
     sub hget { $_[0]->{$_[1]}{$_[2]} }
     sub hset { $_[0]->{$_[1]}{$_[2]} = $_[3]; 1 }
     sub hdel { delete $_[0]->{$_[1]}{$_[2]}; 1 }
+    sub sadd { 1 }
     sub quit { 1 }
 }
 
 package ShinobuTransactionalArchiveRedis {
     sub new { bless { archives => {} }, shift }
     sub exists { exists $_[0]->{archives}{$_[1]} }
-    sub hget { return $_[2] eq "arcsize" ? 512_001 : 1 }
+    sub hget { return $_[2] eq "arcsize" ? 512_001 : ($_[0]->{file} // 1) }
     sub quit { 1 }
 }
 
@@ -190,6 +192,8 @@ note('failed initial ingest remains retryable until add_new_file completes');
     local *Shinobu::is_archive = sub { 1 };
     local *Shinobu::wait_for_stable_size = sub { 1 };
     local *Shinobu::compute_id = sub { "1234567890abcdef1234567890abcdef12345678" };
+    local *Shinobu::resolve_archive_id = sub { $_[1] };
+    local *Shinobu::add_archive_to_redis = sub { $_[2]->{file} = $_[1]; 1 };
     local *Shinobu::exec_with_lock_pure = sub {
         my (undef, $code) = @_;
         return (1, $code->());
@@ -232,6 +236,8 @@ note('failed ingest with changed content migrates partial state and retries full
     local *Shinobu::is_archive = sub { 1 };
     local *Shinobu::wait_for_stable_size = sub { 1 };
     local *Shinobu::compute_id = sub { shift @computed_ids };
+    local *Shinobu::resolve_archive_id = sub { $_[1] };
+    local *Shinobu::add_archive_to_redis = sub { $_[2]->{file} = $_[1]; 1 };
     local *Shinobu::exec_with_lock_pure = sub {
         my (undef, $code) = @_;
         return (1, $code->());

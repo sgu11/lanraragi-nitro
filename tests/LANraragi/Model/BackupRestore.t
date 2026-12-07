@@ -42,9 +42,10 @@ $db->hset($id, toc => '{"1":"Chapter"}');
 LANraragi::Model::Tankoubon::create_tankoubon('복원할 모음', $tank);
 LANraragi::Model::Tankoubon::update_metadata($tank, { metadata => { summary => 'Nonempty summary', tags => 'series:fixture' } });
 LANraragi::Model::Tankoubon::add_to_tankoubon($tank, $id);
-LANraragi::Model::Category::create_category('복원할 분류', '', 0, $category);
+LANraragi::Model::Category::create_category('복원할 분류', '', 1, $category);
 LANraragi::Model::Category::add_to_category($category, $tank);
 LANraragi::Model::Category::add_to_category($category, $id);
+$db->hset($id, progress => 3);
 my $backup = LANraragi::Model::Backup::build_backup_JSON();
 
 subtest 'successful backup round trip restores tank metadata before category relationships' => sub {
@@ -60,6 +61,8 @@ subtest 'successful backup round trip restores tank metadata before category rel
     is($restored{tags}, 'series:fixture', 'own tags restored');
     is_deeply($restored{archives}, [$id], 'ordered tank members restored');
     my %cat = LANraragi::Model::Category::get_category($category);
+    is($cat{pinned}, 1, 'category pin restored');
+    is($db->hget($id, 'progress'), 3, 'server progress restored');
     is($cat{name}, '복원할 분류', 'Unicode category name restored');
     is_deeply($cat{archives}, [$tank, $id], 'category retains newly restored tank and archive');
     is(LANraragi::Utils::Redis::redis_decode($db->hget($id, 'title')), '복원할 책', 'archive metadata restored');
@@ -69,6 +72,20 @@ subtest 'successful backup round trip restores tank metadata before category rel
     LANraragi::Model::Backup::restore_from_JSON($backup);
     is($db->zcount($tank, -1, -1), 1, 'repeated restore does not duplicate summary metadata');
     is($search->zscore('LRR_STATS', 'series:fixture'), 1, 'repeated restore does not duplicate own-tag statistics');
+};
+
+subtest 'legacy omission preserves state and explicit zero restores zero' => sub {
+    my $data = decode_json($backup);
+    delete $data->{categories}[0]{pinned};
+    delete $data->{archives}[0]{progress};
+    LANraragi::Model::Backup::restore_from_JSON(encode_json($data));
+    is($db->hget($category, 'pinned'), 1);
+    is($db->hget($id, 'progress'), 3);
+    $data->{categories}[0]{pinned} = 0;
+    $data->{archives}[0]{progress} = 0;
+    LANraragi::Model::Backup::restore_from_JSON(encode_json($data));
+    is($db->hget($category, 'pinned'), 0);
+    is($db->hget($id, 'progress'), 0);
 };
 
 subtest 'partial matching libraries retain available members and report missing references' => sub {

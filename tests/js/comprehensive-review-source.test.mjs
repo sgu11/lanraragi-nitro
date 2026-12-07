@@ -55,7 +55,8 @@ test("backup errors and custom column names stay text-only", async () => {
         source("public/js/backup.js"),
         source("public/js/mod/index.js"),
     ]);
-    assert.match(backup, /\$\("#result"\)\.text\(data\.result\.error\)/);
+    assert.match(backup, /finishOperation\(data\.result\.error \|\| I18N\.BackupFailed\)/);
+    assert.match(backup, /\$\("#result"\)\.text\(message\)/);
     assert.doesNotMatch(backup, /\.html\(data\.result\.error\)/);
     assert.match(index, /const columnLabel = LRR\.encodeHTML\(/);
     assert.doesNotMatch(index, /\$\(`#header-\$\{column\}`\)\.html\(/);

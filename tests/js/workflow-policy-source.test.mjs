@@ -10,16 +10,15 @@ function workflow(name) {
     return readFileSync(join(root, ".github/workflows", name), "utf8");
 }
 
-test("branch pushes use the fast gate while guarded jobs remain conditional", () => {
+test("Nitro pushes use the fast gate while guarded jobs remain conditional", () => {
     const source = workflow("push-continuous-integration.yml");
 
     assert.match(source, /push:\n\s+branches:\n\s+- dev/);
-    assert.match(source, /name: Fast fork push gate/);
+    assert.match(source, /name: Fast Nitro push gate/);
     assert.match(source, /needs\.classify\.outputs\.full_gate == 'true'/);
     assert.match(source, /needs\.classify\.outputs\.perl == 'true'/);
     assert.match(source, /needs\.classify\.outputs\.long_browser == 'true'/);
     assert.match(source, /git merge-base "\$CURRENT_SHA" "origin\/\$DEFAULT_BRANCH"/);
-    assert.match(source, /--changes-file \/tmp\/lrr-change-inventory\/lrr-changes\.txt/);
     assert.match(source, /github\.event_name == 'workflow_dispatch' && inputs\.run_windows_integration/);
     assert.match(source, /testSuite:[\s\S]*?runs-on: ubuntu-latest/);
     assert.match(source, /integrationTestsDocker:[\s\S]*?runs-on: ubuntu-latest/);
@@ -35,19 +34,6 @@ test("nightly multi-platform, Windows, and Homebrew jobs are manual", () => {
     assert.match(delivery, /if: \$\{\{ inputs\.build_windows_msi \}\}/);
     assert.match(brew, /^"on": workflow_dispatch/);
     assert.doesNotMatch(brew, /^\s*push:/m);
-});
-
-test("artifact transfer uses supported GitHub Actions versions", () => {
-    const source = workflow("push-continuous-integration.yml");
-    const artifactActions = [...source.matchAll(/actions\/(?:upload|download)-artifact@v\d+/g)]
-        .map((match) => match[0]);
-
-    assert.deepEqual(artifactActions, [
-        "actions/upload-artifact@v7",
-        "actions/download-artifact@v4",
-        "actions/upload-artifact@v7",
-        "actions/upload-artifact@v7",
-    ]);
 });
 
 test("guarded suite builds its Docker action context after copying tests", () => {
@@ -67,7 +53,7 @@ test("guarded test entrypoint starts its required local Valkey service", () => {
     assert.match(entrypoint, /trap cleanup EXIT/);
 });
 
-test("the guarded job checks out the external integration suite from GitHub", () => {
+test("Nitro checks out the external integration suite from GitHub", () => {
     const source = workflow("push-continuous-integration.yml");
     const linuxJob = source.match(/integrationTestsDocker:[\s\S]*?\n  integrationTestsWindows:/)?.[0];
 

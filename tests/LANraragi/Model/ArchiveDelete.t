@@ -5,6 +5,7 @@ use utf8;
 use Test::More;
 
 use LANraragi::Model::Archive;
+use LANraragi::Model::Category;
 
 package FakeArchiveDeleteRedis {
     sub new {
@@ -23,6 +24,8 @@ package FakeArchiveDeleteRedis {
         my ( $self, $key, $field ) = @_;
         return $self->{hashes}{$key}{$field};
     }
+
+    sub hgetall { return %{ $_[0]->{hashes}{$_[1]} || {} } }
 
     sub hexists {
         my ( $self, $key, $field ) = @_;
@@ -97,7 +100,7 @@ my @page_cache_clears;
     local *LANraragi::Model::Config::get_redis_search = sub { return $search_redis };
     local *LANraragi::Model::Config::get_redis_config = sub { return $config_redis };
     local *LANraragi::Model::Tankoubon::get_tankoubons_containing_archive = sub { return () };
-    local *LANraragi::Model::Category::get_categories_containing_archive = sub { return () };
+    local *LANraragi::Model::Category::remove_deleted_member = sub { return () };
     local *LANraragi::Model::Dedup::CoverIndex::remove_pairs_for_archive = sub { return 0 };
     local *LANraragi::Model::Archive::get_archive_path = sub { return "missing-file.cbz" };
     local *LANraragi::Model::Archive::invalidate_cache = sub {

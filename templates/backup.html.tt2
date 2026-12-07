@@ -44,16 +44,16 @@
 			<tbody id='files'>
 				<tr>
 					<td>
-						<span id='do-backup' class="stdbtn" style="height:50px; display:inline-block">
+						<button type="button" id='do-backup' class="stdbtn" style="height:50px; display:inline-block">
 							<i style="padding-top:6px; padding-bottom: 5px" class="fa fa-download fa-2x"></i><br>
 							<span>[% c.lh("Backup Database") %]</span>
-						</span>
+						</button>
 					</td>
 					<td>
 						<span class="stdbtn fileinput-button" style="height:50px; display:inline-block;">
 							<i style="padding-top:6px; padding-bottom: 5px" class="fa fa-upload fa-2x"></i><br>
 							<span>[% c.lh("Restore Backup") %]</span>
-							<input type="file" id="fileupload" multiple="" name="file">
+							<input type="file" id="fileupload" name="file">
 						</span>
 					</td>
 				</tr>

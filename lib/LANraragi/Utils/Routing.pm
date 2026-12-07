@@ -71,7 +71,7 @@ sub apply_routes {
     # Routers used for all loginless routes
     my $public_routes = $self->routes;
 
-    $public_routes->get( '/js/:version/*filepath' => [ version => qr/\d+\.\d+\.\d+/ ] )->to(
+    $public_routes->get( '/js/:version/*filepath' => [ version => qr/[0-9A-Za-z._-]+/ ] )->to(
         cb => sub {
             my $c = shift;
             my $static_dir = @{ $self->static->paths }[0];

@@ -5,6 +5,10 @@ use warnings;
 use utf8;
 
 use Redis;
+use Digest::SHA qw(sha256_hex);
+use Fcntl qw(:flock);
+use File::Temp qw(tempfile);
+use Time::HiRes qw(gettimeofday);
 use Mojo::JSON qw(decode_json encode_json);
 
 use LANraragi::Model::Category;
@@ -13,6 +17,9 @@ use LANraragi::Utils::String   qw(trim_CRLF);
 use LANraragi::Utils::Database qw(invalidate_cache set_title set_tags set_summary);
 use LANraragi::Utils::Logging  qw(get_logger);
 use LANraragi::Utils::Redis    qw(redis_decode redis_encode);
+use LANraragi::Utils::Generic  qw(exec_with_lock_pure);
+use LANraragi::Utils::RedisScript qw(evalsha_cached);
+use LANraragi::Utils::TempFolder qw(get_temp);
 
 #build_backup_JSON($job)
 #Goes through the Redis archive IDs and builds a JSON string containing their metadata.
@@ -51,6 +58,7 @@ sub build_backup_JSON {
                 catid    => $key,
                 name     => $name,
                 search   => $search,
+                pinned   => ($data{pinned} // 0) eq "1" ? 1 : 0,
                 archives => decode_json($archives)
             );
 
@@ -124,6 +132,7 @@ sub build_backup_JSON {
                 archive_id  => $archive_id
             );
 
+            $stamp{page} = 0 + $stamp_hash{page} if defined $stamp_hash{page};
             push @{ $backup{stamps} }, \%stamp;
         };
 
@@ -135,10 +144,10 @@ sub build_backup_JSON {
     my $arc_count  = 0;
     my $total_arcs = scalar @keys;
 
-    # Pipelined HMGET — fetch only the 5 fields we need for backup, one round-trip instead of N.
+    # Pipelined HMGET — fetch only the fields we need for backup, one round-trip instead of N.
     # Callback sig is (reply, error); use $_[0] for the arrayref of field values.
     my @hmget_results;
-    my @fields = qw(name title tags summary thumbhash spreadstart stamps toc);
+    my @fields = qw(name title tags summary thumbhash spreadstart stamps toc progress);
     for my $id (@keys) {
         $redis->hmget( $id, @fields, sub { push @hmget_results, [ $id, $_[0] ] } );
     }
@@ -147,7 +156,7 @@ sub build_backup_JSON {
     for my $pair (@hmget_results) {
         my ( $id, $values ) = @$pair;
         eval {
-            my ( $name, $title, $tags, $summary, $thumbhash, $spreadstart, $stamps, $toc ) = @$values;
+            my ( $name, $title, $tags, $summary, $thumbhash, $spreadstart, $stamps, $toc, $progress ) = @$values;
 
             ( $_ = redis_decode($_) ) for ( $name, $title, $tags, $summary, $toc );
             ( $_ = trim_CRLF($_) )    for ( $name, $title, $tags, $summary );
@@ -165,6 +174,7 @@ sub build_backup_JSON {
                 toc         => $toc
             );
 
+            $arc{progress} = $progress if defined($progress) && $progress =~ /\A[0-9]+\z/;
             push @{ $backup{archives} }, \%arc;
         };
 
@@ -235,6 +245,8 @@ sub _validate_restore_payload {
             die "Invalid backup: category archive identifier has an invalid format.\n"
               unless defined($id) && !ref($id) && ( $id =~ /^[a-f0-9]{40}$/i || $id =~ /^TANK_\d{10}$/ );
         }
+        die "Invalid backup: category pinned must be 0 or 1.\n"
+          if exists $category->{pinned} && (!defined $category->{pinned} || ref $category->{pinned} || $category->{pinned} !~ /\A[01]\z/);
         $category->{search} = "" unless defined $category->{search};
         die "Invalid backup: category search must be a string.\n" if ref $category->{search};
     }
@@ -270,10 +282,19 @@ sub _validate_restore_payload {
             $archive->{$field} = "" unless defined $archive->{$field};
             die "Invalid backup: archive '$field' must be a string.\n" if ref $archive->{$field};
         }
+        die "Invalid backup: archive progress must be a nonnegative integer.\n"
+          if exists $archive->{progress} && (!defined $archive->{progress} || ref $archive->{progress} || $archive->{progress} !~ /\A[0-9]+\z/);
         for my $field (qw(thumbhash spreadstart stamps toc)) {
             die "Invalid backup: archive '$field' must be a string or null.\n"
               if defined $archive->{$field} && ref $archive->{$field};
         }
+    }
+
+    for my $archive (@{$json->{archives}}) {
+        my $list = defined($archive->{stamps}) ? eval { decode_json(redis_encode($archive->{stamps})) } : [];
+        die "Invalid backup: archive stamps must contain a JSON list of stamp IDs.\n"
+            unless ref($list) eq 'ARRAY' && !grep { !defined($_) || ref($_) || !/\ASTAMPS_\d+_\d+\z/ } @$list;
+        $archive->{stamp_ids} = $list;
     }
 
     for my $stamp ( @{ $json->{stamps} } ) {
@@ -286,201 +307,178 @@ sub _validate_restore_payload {
           unless $stamp->{stamp_id} =~ /^STAMPS_\d+_\d+$/;
         die "Invalid backup: stamp archive identifier has an invalid format.\n"
           unless $stamp->{archive_id} =~ /^[a-f0-9]{40}$/i;
+        die "Invalid backup: stamp page must be a nonnegative integer.\n"
+            if exists $stamp->{page} && (!defined($stamp->{page}) || ref($stamp->{page}) || $stamp->{page} !~ /\A[0-9]+\z/);
     }
 
     return $json;
 }
 
-#restore_from_JSON(backupJSON, $job)
-#Restores metadata from a JSON to the Redis archive, for existing IDs.
-#If $job is provided (Minion job), progress will be reported via job notes.
+# The permanent lock inode is shared by this installation's workers.
+# Its lifetime follows the process, while the Redis journal survives it.
+sub restore_job {
+    my ($json_data, $job) = @_;
+    my $json = _validate_restore_payload(decode_json($json_data));
+    my $dir = get_temp() . '/.restore';
+    mkdir $dir, 0700 unless -d $dir;
+    open my $lock, '>>', "$dir/lock" or die "Cannot open restore lock: $!\n";
+    flock($lock, LOCK_EX | LOCK_NB) or die "Another backup restore is already running.\n";
+
+    my $config = LANraragi::Model::Config->get_redis_config;
+    my $key = 'LRR_RESTORE_CHECKPOINT';
+    my %journal = $config->hgetall($key);
+    my $id = $job->id;
+    my $digest = sha256_hex($json_data);
+    die "A newer backup restore superseded this job.\n" if ($journal{job} // 0) > $id;
+    return if ($journal{job} // 0) == $id && $journal{complete};
+    if (($journal{digest} // '') ne $digest || $journal{complete}) {
+        %journal = (digest => $digest, job => $id, snapshot => join('-', $id, gettimeofday(), $$));
+        $config->multi;
+        $config->del($key);
+        $config->hset($key, %journal);
+        $config->exec;
+    } else {
+        $config->hset($key, job => $id);
+    }
+
+    my $snapshot = "$dir/before-$journal{snapshot}.json";
+    unless (-f $snapshot) {
+        my ($fh, $path) = tempfile('before-XXXXXX', DIR => $dir, UNLINK => 1);
+        binmode $fh;
+        print {$fh} build_backup_JSON() or die "Cannot write pre-restore backup: $!\n";
+        close $fh or die "Cannot close pre-restore backup: $!\n";
+        rename($path, $snapshot) or die "Cannot publish pre-restore backup: $!\n";
+    }
+    _apply_restore($json, $job, \%journal, sub { $config->hset($key, @_) });
+    $config->hset($key, complete => 1);
+    $config->quit;
+}
+
+sub _restore_archive_stamps {
+    my ($redis, $archive, $ids, $records) = @_;
+    my $script = <<'LUA';
+local archive, ids, records = unpack(ARGV)
+if redis.call('EXISTS', archive) == 0 or redis.call('SISMEMBER', 'LRR_DELETING', archive) == 1 then return 0 end
+ids = cjson.decode(ids)
+records = cjson.decode(records)
+local restored, kept = {}, {}
+for _, key in ipairs(ids) do
+    local record = records[key]
+    local owner = redis.call('HGET', key, 'archive_id')
+    if not kept[key] and (owner == archive or (not owner and record and redis.call('EXISTS', key) == 0)) then
+        if record then
+            redis.call('HSET', key, 'archive_id', archive, 'content', record.content, 'position', record.position)
+            if record.page ~= nil then redis.call('HSET', key, 'page', record.page) end
+        end
+        table.insert(restored, key)
+        kept[key] = true
+    end
+end
+local previous = redis.call('HGET', archive, 'stamps') or '[]'
+local ok, old = pcall(cjson.decode, previous)
+if ok and string.match(previous, '^%s*%[') then
+    for _, key in ipairs(old) do
+        if type(key) == 'string' and string.match(key, '^STAMPS_%d+_%d+$')
+            and not kept[key] and redis.call('HGET', key, 'archive_id') == archive then
+            redis.call('DEL', key)
+        end
+    end
+end
+redis.call('HSET', archive, 'stamps', #restored > 0 and cjson.encode(restored) or '[]')
+return 1
+LUA
+    return evalsha_cached($redis, 'restore_archive_stamps', $script, $archive, encode_json($ids), encode_json($records));
+}
+
+# Synchronous model entry point retained for callers that own the lifecycle.
 sub restore_from_JSON {
-    my ( $json_data, $job ) = @_;
-    my $json   = _validate_restore_payload( decode_json($json_data) );
+    my ($json_data, $job) = @_;
+    return _apply_restore(_validate_restore_payload(decode_json($json_data)), $job, {}, sub {});
+}
+
+sub _apply_restore {
+    my ($json, $job, $journal, $checkpoint) = @_;
     my $redis  = LANraragi::Model::Config->get_redis;
-    my $logger = get_logger( "Backup/Restore", "lanraragi" );
-
-    $logger->info("Received a JSON backup to restore.");
-
-    # Clean the database before restoring from JSON
-    LANraragi::Utils::Database::clean_database();
-
-    my $cat_count   = 0;
-    my $total_cats  = scalar @{ $json->{categories} };
-    my $tank_count  = 0;
-    my $total_tanks = $json->{tankoubons} ? scalar @{ $json->{tankoubons} } : 0;
-    my $arc_count   = 0;
-    my $total_arcs  = scalar @{ $json->{archives} };
-
-    my $skipped_memberships = 0;
-
-    # Create tankoubons before resolving category references to them.
-    foreach my $tank ( @{ $json->{tankoubons} } ) {
-
-        my $tank_id = $tank->{"tankid"};
-        $logger->info("Restoring Tankoubon $tank_id...");
-
-        LANraragi::Model::Tankoubon::create_tankoubon( $tank->{name}, $tank_id )
-          unless $redis->exists($tank_id);
-        my ( $updated, $error ) = LANraragi::Model::Tankoubon::update_metadata(
-            $tank_id, { metadata => { map { $_ => $tank->{$_} // "" } qw(name summary tags) } }
-        );
-        die "Could not restore Tankoubon $tank_id: $error\n" unless $updated;
-
-        # Metadata backups can be restored over a partial matching library.
-        # Keep available members and report missing references instead of
-        # silently rejecting the complete list.
-        my @archives = grep { $redis->exists($_) } @{ $tank->{archives} };
-        $skipped_memberships += @{ $tank->{archives} } - @archives;
-        ( $updated, $error ) = LANraragi::Model::Tankoubon::update_archive_list(
-            $tank_id, { archives => \@archives }
-        );
-        die "Could not restore Tankoubon $tank_id members: $error\n" unless $updated;
-
-        $tank_count++;
-
-        # Report progress if job is provided
-        if ($job) {
-            $job->note(
-                categories_processed => $cat_count,
-                total_categories     => $total_cats,
-                tankoubons_processed => $tank_count,
-                total_tankoubons     => $total_tanks,
-                status               => "Restoring tankoubons..."
-            );
-        }
+    my $logger = get_logger("Backup/Restore", "lanraragi");
+    unless ($journal->{cleaned}) {
+        LANraragi::Utils::Database::clean_database();
+        $checkpoint->(cleaned => 1);
     }
 
-    foreach my $category ( @{ $json->{categories} } ) {
-
-        my $cat_id = $category->{"catid"};
-        $logger->info("Restoring Category $cat_id...");
-
-        my $name     = $category->{"name"};
-        my $search   = $category->{"search"};
-        my @archives = @{ $category->{"archives"} };
-
-        LANraragi::Model::Category::create_category( $name, $search, 0, $cat_id );
-
-        # Explicitly set "new category" values to avoid them being absent from the DB entry
-        # (which likely breaks a bunch of things)
-        $redis->hset( $cat_id, "archives", "[]" );
-
-        foreach my $arcid (@archives) {
-            next if length $search;
-            unless ( $redis->exists($arcid) ) {
-                $skipped_memberships++;
-                next;
-            }
-            my ( $added, $error ) = LANraragi::Model::Category::add_to_category( $cat_id, $arcid );
-            die "Could not restore Category $cat_id: $error\n" unless $added;
-        }
-
-        $cat_count++;
-
-        # Report progress if job is provided
-        if ($job) {
-            $job->note(
-                categories_processed => $cat_count,
-                total_categories     => $total_cats,
-                status               => "Restoring categories..."
-            );
-        }
+    my ($tank_count, $cat_count, $arc_count) = @{$journal}{qw(tanks categories archives)};
+    $_ //= 0 for ($tank_count, $cat_count, $arc_count);
+    my $skipped = $journal->{skipped} // 0;
+    my %stamp_records;
+    for my $stamp (@{$json->{stamps}}) {
+        $stamp_records{$stamp->{archive_id}}{$stamp->{stamp_id}} = $stamp;
     }
-
-    foreach my $archive ( @{ $json->{archives} } ) {
-        my $id = $archive->{"arcid"};
-
-        #If the archive exists, restore metadata.
-        if ( $redis->exists($id) ) {
-
-            $logger->info("Restoring metadata for Archive $id...");
-            my $thumbhash = redis_encode( $archive->{"thumbhash"} // "" );
-
-            set_title( $id, $archive->{"title"} );
-            set_tags( $id, $archive->{"tags"} );
-            set_summary( $id, $archive->{"summary"} );
-
-            if ( exists $archive->{"spreadstart"} ) {
-                $redis->hset( $id, "spreadstart", $archive->{"spreadstart"} );
-            }
-
-            if (   $redis->hexists( $id, "thumbhash" )
-                && $redis->hget( $id, "thumbhash" ) ne "" ) {
-                $redis->hset( $id, "thumbhash", $thumbhash );
-            }
-
-            if ( defined $archive->{"stamps"} ) {
-                my $stamps = redis_encode( $archive->{"stamps"} );
-                $redis->hset( $id, "stamps", $stamps );
-            } else {
-                $redis->hset( $id, "stamps", "[]" );
-            }
-
-            if ( defined $archive->{"toc"} ) {
-                my $toc = redis_encode( $archive->{"toc"} );
-                $redis->hset( $id, "toc", $toc );
-            } else {
-                $redis->hset( $id, "toc", "{}" );
-            }
-
-        }
-
-        $arc_count++;
-
-        # Report progress periodically (every 100 archives) if job is provided
-        if ( $job && $arc_count % 100 == 0 ) {
-            $job->note(
-                categories_processed => $cat_count,
-                total_categories     => $total_cats,
-                tankoubons_processed => $tank_count,
-                total_tankoubons     => $total_tanks,
-                archives_processed   => $arc_count,
-                total_archives       => $total_arcs,
-                status               => "Restoring archives..."
-            );
-        }
-    }
-
-    foreach my $stamp ( @{ $json->{stamps} } ) {
-        my $stamp_id = $stamp->{"stamp_id"};
-
-        my $content = $stamp->{"content"};
-        my $position = $stamp->{"position"};
-        my $archive_id = $stamp->{"archive_id"};
-
-        #If the archive exists, restore metadata.
-        if ( $redis->exists($archive_id) ) {
-
-            ( $_ = redis_encode($_) ) for ( $content, $position, $archive_id );
-
-            $redis->hset( $stamp_id, "content", $content);
-            $redis->hset( $stamp_id, "position", $position);
-            $redis->hset( $stamp_id, "archive_id", $archive_id);
-        }
-
-    }
-
-    $logger->warn("Skipped $skipped_memberships missing collection members during restore.")
-      if $skipped_memberships;
-
-    # Final progress update
-    if ($job) {
+    my $report = sub {
+        my ($status) = @_;
+        return unless $job;
         $job->note(
-            categories_processed => $cat_count,
-            total_categories     => $total_cats,
-            tankoubons_processed => $tank_count,
-            total_tankoubons     => $total_tanks,
-            archives_processed   => $arc_count,
-            total_archives       => $total_arcs,
-            skipped_memberships  => $skipped_memberships,
-            status               => "Finalizing restore..."
+            categories_processed => $cat_count, total_categories => scalar(@{$json->{categories}}),
+            tankoubons_processed => $tank_count, total_tankoubons => scalar(@{$json->{tankoubons}}),
+            archives_processed => $arc_count, total_archives => scalar(@{$json->{archives}}),
+            skipped_memberships => $skipped, status => $status
         );
+    };
+
+    for my $i ($tank_count .. $#{$json->{tankoubons}}) {
+        my $tank = $json->{tankoubons}[$i];
+        my $id = $tank->{tankid};
+        my ($locked) = exec_with_lock_pure(["tankoubon-write:$id"], sub {
+            LANraragi::Model::Tankoubon::create_tankoubon($tank->{name}, $id) unless $redis->exists($id);
+            my ($updated, $error) = LANraragi::Model::Tankoubon::update_metadata(
+                $id, {metadata => {map {$_ => $tank->{$_} // ''} qw(name summary tags)}} );
+            die "Could not restore Tankoubon $id: $error\n" unless $updated;
+            my @archives = grep { $redis->exists($_) && !$redis->sismember('LRR_DELETING', $_) } @{$tank->{archives}};
+            ($updated, $error) = LANraragi::Model::Tankoubon::update_archive_list($id, {archives => \@archives});
+            die "Could not restore Tankoubon $id members: $error\n" unless $updated;
+            $skipped += @{$tank->{archives}} - @archives;
+        });
+        die "Tankoubon $id is busy. Retry the restore.\n" unless $locked;
+        $checkpoint->(tanks => ++$tank_count, skipped => $skipped);
+        $report->("Restoring tankoubons...");
     }
 
-    # Force a refresh
+    for my $i ($cat_count .. $#{$json->{categories}}) {
+        my $category = $json->{categories}[$i];
+        my $id = $category->{catid};
+        my ($locked) = exec_with_lock_pure(["category-write:$id"], sub {
+            $skipped += LANraragi::Model::Category::restore_category(
+                $redis, $id, @{$category}{qw(name search pinned archives)});
+        });
+        die "Category $id is busy. Retry the restore.\n" unless $locked;
+        $checkpoint->(categories => ++$cat_count, skipped => $skipped);
+        $report->("Restoring categories...");
+    }
+
+    for my $i ($arc_count .. $#{$json->{archives}}) {
+        my $archive = $json->{archives}[$i];
+        my $id = $archive->{arcid};
+        my ($locked) = exec_with_lock_pure(["archive-write:$id"], sub {
+            return if !$redis->exists($id) || $redis->sismember('LRR_DELETING', $id);
+            set_title($id, $archive->{title});
+            set_tags($id, $archive->{tags});
+            set_summary($id, $archive->{summary});
+
+            my @fields = (toc => redis_encode($archive->{toc} // '{}'));
+            push @fields, progress => $archive->{progress} if exists $archive->{progress};
+            push @fields, spreadstart => $archive->{spreadstart} if defined $archive->{spreadstart};
+            push @fields, thumbhash => redis_encode($archive->{thumbhash} // '')
+                if length($redis->hget($id, 'thumbhash') // '');
+            $redis->hset($id, @fields);
+            _restore_archive_stamps($redis, $id, $archive->{stamp_ids}, $stamp_records{$id} // {});
+        });
+        die "Archive $id is busy. Retry the restore.\n" unless $locked;
+        $checkpoint->(archives => ++$arc_count);
+        $report->("Restoring archives...") if $arc_count % 100 == 0;
+    }
+
+    $logger->warn("Skipped $skipped missing collection members during restore.") if $skipped;
+    $report->("Finalizing restore...");
     invalidate_cache();
-    $redis->quit();
+    $redis->quit;
 }
 
 1;

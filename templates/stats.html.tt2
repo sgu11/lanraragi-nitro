@@ -9,8 +9,8 @@
 	<meta name="mobile-web-app-capable" content="yes" />
 	<meta name="apple-mobile-web-app-capable" content="yes" />
 
-	<link type="image/png" rel="icon" href="favicon.ico" />
-	<link rel="manifest" href="app.webappmanifest" />
+	<link type="image/png" rel="icon" href="[% c.url_for("/favicon.ico") %]" />
+	<link rel="manifest" href="[% c.url_for("/app.webappmanifest") %]" />
 	<link rel="stylesheet" type="text/css" href="[% c.url_for("/css/lrr.css?$asset_version") %]" />
 
 	<link rel="stylesheet" type="text/css" href="[% c.url_for("/css/vendor/fontawesome-all.min.css") %]" />
@@ -44,7 +44,7 @@
 				[% c.lh("Archives on record") %]
 				<br><br>
 				<i class="fa fa-tags fa-2x" aria-hidden="true"></i> <span style="font-size: 20px" id="tagcount">
-					<i id="spinner" class="fa fa-virus fa-spin"></i> </span>
+					<i id="tagcount-spinner" class="fa fa-virus fa-spin"></i> </span>
 				[% c.lh("Different tags existing") %]
 				<br><br>
 				<i class="fa fa-folder-open fa-2x" aria-hidden="true"></i> <span style="font-size: 20px"> [% arcsize %]

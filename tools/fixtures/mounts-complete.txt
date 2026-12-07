@@ -1,8 +1,10 @@
 # Complete fork public mount inventory (fixture for audit-public-mounts.mjs)
 ./LANraragi/tools/openapi.yaml:/home/koyomi/lanraragi/tools/openapi.yaml:ro
 ./LANraragi/public/js/backup.js:/home/koyomi/lanraragi/public/js/backup.js:ro
+./LANraragi/public/js/upload.js:/home/koyomi/lanraragi/public/js/upload.js:ro
 ./LANraragi/public/js/batch.js:/home/koyomi/lanraragi/public/js/batch.js:ro
 ./LANraragi/public/js/category.js:/home/koyomi/lanraragi/public/js/category.js:ro
+./LANraragi/public/js/config.js:/home/koyomi/lanraragi/public/js/config.js:ro
 ./LANraragi/public/js/edit.js:/home/koyomi/lanraragi/public/js/edit.js:ro
 ./LANraragi/public/js/logs.js:/home/koyomi/lanraragi/public/js/logs.js:ro
 ./LANraragi/public/js/plugins.js:/home/koyomi/lanraragi/public/js/plugins.js:ro
@@ -12,6 +14,7 @@
 ./LANraragi/public/js/mod/index_datatables.js:/home/koyomi/lanraragi/public/js/mod/index_datatables.js:ro
 ./LANraragi/public/js/mod/index-order.js:/home/koyomi/lanraragi/public/js/mod/index-order.js:ro
 ./LANraragi/public/js/reader.js:/home/koyomi/lanraragi/public/js/reader.js:ro
+./LANraragi/public/js/stats.js:/home/koyomi/lanraragi/public/js/stats.js:ro
 ./LANraragi/public/js/mod/server.js:/home/koyomi/lanraragi/public/js/mod/server.js:ro
 ./LANraragi/public/js/mod/reader-spread.js:/home/koyomi/lanraragi/public/js/mod/reader-spread.js:ro
 ./LANraragi/public/js/mod/reader-progress.js:/home/koyomi/lanraragi/public/js/mod/reader-progress.js:ro

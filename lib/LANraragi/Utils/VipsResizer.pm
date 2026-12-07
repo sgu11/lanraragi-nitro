@@ -28,6 +28,26 @@ sub resize_page ( $self, $content, $quality, $format ) {
     return $buffer;
 }
 
+# Display widths are bounded API buckets; limit pixels as well as width for
+# exceptionally tall pages. Never enlarge a small source.
+sub resize_display ($self, $content, $quality, $size) {
+    my $probe = LANraragi::Utils::Vips::new_from_buffer($content);
+    my $width = LANraragi::Utils::Vips::width($probe);
+    my $height = LANraragi::Utils::Vips::height($probe);
+    LANraragi::Utils::Vips::unref_image($probe);
+    return $content if $width <= $size && $width * $height <= 16_000_000;
+    my $ratio = $size / $width;
+    $ratio = 1 if $ratio > 1;
+    my $pixel_ratio = sqrt(16_000_000 / ($width * $height));
+    $ratio = $pixel_ratio if $pixel_ratio < $ratio;
+    my $img = LANraragi::Utils::Vips::fit_resize($content, int($width * $ratio) || 1, int($height * $ratio) || 1);
+    my $buffer = eval { LANraragi::Utils::Vips::write_to_buffer($img, '.jpg', $quality) };
+    my $error = $@;
+    LANraragi::Utils::Vips::unref_image($img);
+    die $error if $error;
+    return $buffer;
+}
+
 sub resize_thumbnail ( $self, $content, $quality, $use_hq, $format ) {
     $self->{logger}->trace("VIPS: Resizing page");
     my $img = LANraragi::Utils::Vips::fit_resize( $content, 500, 1000 );
